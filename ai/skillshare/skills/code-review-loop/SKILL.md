@@ -1,6 +1,6 @@
 ---
 name: code-review-loop
-description: Review, repair, and verify code, plans, or docs in bounded rounds (internal or external panel, with optional two-pass waves). Use code-review for read-only review.
+description: Review, repair, and verify code, plans, or docs in bounded rounds (internal or external panel, including parallel two-pass families). Use code-review for read-only review.
 metadata:
   origin: custom
 ---
@@ -11,13 +11,13 @@ Own assessment, repairs, verification, and completion for code, planning, or doc
 
 ## Select reviewers
 
-Resolve the reviewer sequence under [Reviewer selection](../code-review/references/reviewer-selection.md) (loop mode) and [Two-pass review](../code-review/references/two-pass-review.md). Each sequential stage (internal, Wave 1 external loop/panel, Wave 2 external loop/panel) runs as its own loop invocation with its own target-based round cap (**5 rounds** for code/implementation; **3 rounds** for plans/documentation); all reviewers in one external panel share that stage's cap.
+Resolve the reviewer sequence under [Reviewer selection](../code-review/references/reviewer-selection.md) (loop mode) and [Two-pass review](../code-review/references/two-pass-review.md). Each sequential stage (`internal`, then the external loop or combined external panel) runs as its own loop invocation with its own target-based round cap (**5 rounds** for code/implementation; **3 rounds** for plans/documentation); all reviewers in one external panel (including both families of any two-pass provider) run in parallel and share that stage's cap.
 
-Examples: `/code-review-loop` (internal), `/code-review-loop claude` (Claude), `/code-review-loop claude, codex, and grok` (combined panel), `/code-review-loop internal and claude & codex` (internal, then combined panel), `/code-review-loop claude and codex x 2` (Wave 1 Opus + Sol panel, then Wave 2 Astra).
+Examples: `/code-review-loop` (internal), `/code-review-loop claude` (Claude), `/code-review-loop claude, codex, and grok` (combined panel), `/code-review-loop internal and claude & codex` (internal, then combined panel), `/code-review-loop claude and codex x 2` (Opus + Sol + Astra combined panel).
 
 ## Coordinate review
 
-Every round reviews under `code-review`. External loops (Codex, Claude, Grok, Gemini) dispatch each reviewer through its one-shot `*-review` skill—never `*-review-loop`—with the caller's selected provider, pass family, and options. Run multiple named external reviewers together as one combined panel loop; keep internal review sequential before an external panel when both are requested, and keep two-pass waves sequential. Use [Subagent roles and reasoning](../execute-plan/references/subagent-reasoning.md) first to choose the runtime control (native subagent for an eligible same-provider internal review vs. T3 `delegate_task` or ACP fallback); once that selector chooses an external or orchestrated delegated review (or ACP fallback), apply [delegated review runtime](../code-review/references/external-runtime.md) for transport, handoff, and fresh per-round tasks.
+Every round reviews under `code-review`. External loops (Codex, Claude, Grok, Gemini) dispatch each reviewer through its one-shot `*-review` skill—never `*-review-loop`—with the caller's selected provider, pass family, and options. Run multiple named external reviewers and expanded two-pass families together in parallel as one combined panel loop; keep internal review sequential before an external panel when both are requested. Use [Subagent roles and reasoning](../execute-plan/references/subagent-reasoning.md) first to choose the runtime control (native subagent for an eligible same-provider internal review vs. T3 `delegate_task` or ACP fallback); once that selector chooses an external or orchestrated delegated review (or ACP fallback), apply [delegated review runtime](../code-review/references/external-runtime.md) for transport, handoff, and fresh per-round tasks.
 
 Reviewers and repair agents reason independently from requirements and current evidence. Give later rounds only concise prior findings, responses, and open objections as unattributed claims to verify; omit unrelated repair history. Report reviewer independence accurately.
 

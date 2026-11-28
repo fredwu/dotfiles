@@ -4,7 +4,7 @@ Detailed round-progression, coverage, and P3 convergence mechanics for [code-rev
 
 ## Per-reviewer state
 
-Track three orthogonal flags for every requested reviewer in the loop stage:
+Track three orthogonal flags for every requested reviewer (provider and family) in the loop stage:
 
 - **`blocked`:** unavailable or exhausted recovery attempts (`failure-recovery.md`).
 - **`open`:** not yet reviewed, or has accepted P0–P2 findings, risky/structural repairs, or real unresolved objections not yet verified.
@@ -12,7 +12,7 @@ Track three orthogonal flags for every requested reviewer in the loop stage:
 
 Every reviewer normally starts non-blocked, `open`, and lacking `broad coverage`.
 
-- **Seeded coverage:** When a caller explicitly invokes a single-pass (or Wave 1) loop to verify localized edits after an equivalent non-blocked broad review of the same target in the same session (such as `ship-plan` Stage 2 after localized post-review plan edits), each matching reviewer that completed that prior broad review starts with `broad coverage` seeded and `open` set for focused verification, while any reviewer without that prior broad review starts unseeded. Wave 2 of a two-pass review never uses seeded coverage; it always starts broad over the current target including Wave 1 repairs.
+- **Seeded coverage:** When a caller explicitly invokes a loop to verify localized edits after an equivalent non-blocked broad review of the same target in the same session (such as `ship-plan` Stage 2 after localized post-review plan edits), each matching reviewer (same provider and family) that completed that prior broad review starts with `broad coverage` seeded and `open` set for focused verification, while any reviewer without that prior broad review starts unseeded.
 
 ## Round progression
 
