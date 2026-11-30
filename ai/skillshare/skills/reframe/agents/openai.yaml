@@ -1,0 +1,6 @@
+interface:
+  display_name: "Reframe"
+  short_description: "Elevate a brief with Altitude, Depth, and Range before planning"
+  default_prompt: "Use $reframe to test the brief's premises against raw evidence and propose higher-altitude goals, specialist methods, cross-disciplinary techniques, and outside judges before planning or execution."
+policy:
+  allow_implicit_invocation: false

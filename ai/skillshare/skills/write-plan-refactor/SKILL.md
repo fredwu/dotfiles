@@ -11,6 +11,8 @@ Audit project-owned code, tests, and documentation for structural problems, lega
 
 ## Approach
 
+Ground the audit in raw repository signals and already-installed language-native structural tools in report-only mode, not only manual file reading: inspect read-only `git log` churn and bug-fix hotspots (files repeatedly changed or fixed together) plus already-installed non-mutating analyzers (such as `mix xref graph --no-compile` when current build artifacts exist, existing compiler diagnostics without triggering compilation, dependency-cycle checks, or an already-installed `knip`) to verify where coupling, change cost, and legacy actually concentrate. Do not install packages, fetch tools, run autofix, trigger builds, or change tracked files; when fresh compilation or an unavailable analyzer is needed, fall back to static inspection and defer that run to execution.
+
 Find root causes, not symptoms. Group related findings by their shared cause, such as a missing boundary, a misplaced responsibility, or an inconsistent convention, and plan one coherent change for each cause. Do not plan patches on patches or local workarounds for a structural problem.
 
 Prefer the simplest design that meets the current requirements. The benefit of each change to correctness, security, clarity, or cost of change must be clearly larger than its effort and risk. Remove what the current requirements do not need before you redesign what stays. Remove or flatten unnecessary abstraction, indirection, configuration, and generality. Do not add layers, patterns, frameworks, or extension points for speculative needs. Follow the project's existing idioms unless they are the problem.
@@ -63,6 +65,6 @@ Treat documentation as first-class, and prefer quality to quantity. Audit README
 
 Rank findings by evidenced impact: security and correctness first, then cost of change, then readability. For each finding, give the root cause, representative locations, the target design, and why it is simpler. Do not list every occurrence.
 
-Put removals before refactors of the code around them, so that no phase reshapes code that a later phase deletes. Put safety-net tests before the refactors that need them. Each phase leaves the code working and consistent, and updates its tests and documentation. A refactor keeps behavior unless the plan names the behavior change, such as a security fix or dropped legacy-data support.
+Put removals before refactors of the code around them, so that no phase reshapes code that a later phase deletes. Put safety-net tests before the refactors that need them. Where a recurring structural defect has a reliable automated check (such as a linter/Credo/ESLint rule, module-boundary check, compiler warning gate, or CI check), include encoding that invariant alongside the refactor so the codebase does not drift back. Each phase leaves the code working and consistent, and updates its tests and documentation. A refactor keeps behavior unless the plan names the behavior change, such as a security fix or dropped legacy-data support.
 
 Performance findings are notes for `write-plan-perf`.

@@ -15,7 +15,7 @@ Both `write-plan-refactor` and `write-plan-perf` are in scope as one audit:
 
 - Override `write-plan-refactor`'s handoffs to `write-plan-perf` and `write-plan-perf`'s narrower focus: neither structural/legacy/documentation findings nor runtime-performance/test-speed/coverage findings are relegated to out-of-scope notes.
 - Only evidenced findings outside both skills become brief notes under `audit-plans.md`.
-- Use `write-plan-perf`'s `Measure` rules during investigation so findings combine measurement with static evidence where safe and practical.
+- Use `write-plan-perf`'s `Measure` rules and `write-plan-refactor`'s raw-history and structural-tool signals during investigation so findings combine runtime measurement, git churn/hotspot history, and static analysis where safe and practical.
 
 ## Synthesis
 
@@ -32,7 +32,8 @@ Rank findings across both audits together: security and correctness first, then 
 
 Sequence phases so lenses reinforce each other instead of churning the same code, while keeping each underlying skill's ordering rules:
 
-1. Capture missing performance baselines early when runtime measurement was unavailable during investigation.
+1. Capture missing performance baselines early where execution can do so safely within existing authority, or otherwise use the closest reproducible local proxy and record the verification limit under `write-plan-perf` (`Measure`).
 2. Put legacy and dead-code removals before refactors or optimizations around them, so no phase reshapes or optimizes code a later phase deletes.
 3. Put safety-net or characterization tests before refactors or risky optimizations (such as caching or concurrency changes) that lack protection.
 4. Put structural refactors before—or unified with—local performance optimizations in the same area, so optimizations target the final design rather than code about to be reshaped.
+5. For durable automated guardrails that qualify under either underlying skill (`write-plan-refactor` or `write-plan-perf`), place each guardrail in the phase that establishes its invariant; use a later numbered phase only for cross-cutting checks that cannot pass until multiple phases land.

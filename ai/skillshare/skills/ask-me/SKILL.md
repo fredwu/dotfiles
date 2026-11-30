@@ -15,6 +15,8 @@ Use judgment for scope, number of questions, format, and follow-up. These rules 
 
 Use the conversation, supplied material, repository instructions, and the code. Investigate read-only only as far as necessary so that you do not ask what the context or the code already answers.
 
+Before locking questions within a proposed solution, test any embedded diagnosis or root-cause premise against raw read-only evidence (code paths, schemas, tests, or git history) when cheap to check. Feed contradicted premises—and any recurring manual chore with an obvious durable automated alternative—through the question bar below: ask only if that bar is met; otherwise record a brief agent decision or proposal, and never adopt automation outside the user's request by default.
+
 Identify the decisions that the intended work depends on. Make a decision yourself when the context, conventions, or evidence support one option, or when a wrong choice is cheap to correct later. Prefer a reasoned decision to a question.
 
 Ask the user only when one of these conditions applies:
