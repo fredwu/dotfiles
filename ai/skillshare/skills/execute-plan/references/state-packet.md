@@ -6,7 +6,7 @@ Single canonical schema for session handoffs (`handoff`), stage transitions (`sh
 
 1. **`Goal / Plan path or scope`:** Objective plus saved plan path (or concise session scope).
 2. **`Progress`:** Current `N/T` phase and `~P% overall` estimate (when executing a plan or `ship-plan`).
-3. **`Selected review sequence & pending stages`:** Exact resolved reviewers, explicit model IDs and effort/options (when user-specified or already resolved), model families (including two-pass pairs), and exact completed vs. pending stages (for example `claude (Opus) + codex (Sol + Astra) panel (pending)` or `internal done, codex (Sol + Astra) panel (pending)`).
+3. **`Selected review sequence & pending stages`:** Exact resolved reviewers, explicit model IDs and effort/options (when user-specified or already resolved), model families (including two-pass pairs), and exact completed vs. pending stages (for example `claude (Opus) + codex (Sol + Astra) panel (pending)` or `internal done, codex (Sol + Astra) panel (pending)`; in `ship-plan`, track Stage 2 plan-review stages and Stage 4 execution-review stages separately so plan completion never marks execution reviews done).
 4. **`Active file paths`:** Exact paths actively edited, under investigation, or needed immediately on resume.
 5. **`Decisions & invariants`:** Accepted user decisions, architectural boundaries, authority limits, and scope exclusions.
 6. **`Verified checks`:** Each passing/failed/reused gate bound to its exact checked state: command, result, commit (`HEAD`), and **content identities** (such as file hashes or diff digests) for relevant dirty and untracked inputs under [Check evidence and reuse](../../final-pass/references/check-evidence.md).
