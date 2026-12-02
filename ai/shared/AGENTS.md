@@ -1,13 +1,14 @@
 ## Agent routing
 
-- The main agent owns the user request, end-to-end reasoning, planning, execution, integration, review, and user interaction. Delegated agents report to their parent even when they inherit these instructions.
-- Delegate only when speed, coverage, independent scrutiny, or context isolation justifies handoff cost. Keep tightly coupled, sequential, or context-heavy work in one loop; do not split work merely to create roles or delegate trivial lookups.
+- The main agent owns the user request, end-to-end reasoning, planning, coordination, integration, review, and user interaction. Delegated agents report to their parent even when they inherit these instructions.
+- Proactively parallelize independent work with subagents instead of working through it sequentially in the main loop. Delegate when a task splits into independent streams—such as parallel codebase investigation, disjoint edits across separate files or modules, independent checks or reviews, or high-volume exploration and log/test triage that benefits from context isolation. Launch independent subagents together in the same turn and, where the runtime supports it, continue non-overlapping work while they run.
+- Keep tightly coupled, strictly sequential, or small tasks (such as a quick lookup or localized edit) in one loop; do not delegate merely to create roles or when handoff cost outweighs the gain.
 - Preserve the main agent's user-selected session model and reasoning settings. Non-review delegates inherit session settings by default, or use a lighter built-in subagent/model tier only for clearly bounded, simple, low-risk work (escalating back if complexity grows).
 - All reviews follow `code-review/references/reviewer-settings.md` for model selection, effort criteria, and explicit verification—separate from non-review delegation defaults.
 - Respect active runtime controls and history-fork limits; never invent roles, tools, or effort parameters, and report material limits.
-- Give each delegate a compact brief (outcome, scope/ownership, relevant decisions/constraints, acceptance criteria, parent reporting), disjoint edit ownership where possible, and serialized access to shared mutable resources.
+- Give each delegate a compact brief (outcome, scope/ownership, relevant decisions/constraints, acceptance criteria, parent reporting) and let it inspect its scoped files directly; enforce disjoint edit ownership for parallel workers and serialize access to shared mutable resources.
 - Delegated agents execute assigned work directly and never spawn children or expand authority unless explicitly authorized by their parent (passing the same boundaries down).
-- Wait for delegated work, verify conclusions against evidence, integrate results, and resolve blockers before claiming completion. Never treat silence as progress: verify real activity (live processes, file changes, new output) before treating a wait as a hang, intervene on confirmed stalls (reporting confirmed stall duration), and stop monitoring timers when watched work ends.
+- Before claiming completion, wait for all delegated work, verify conclusions against evidence, integrate results, and resolve blockers. Never treat silence as progress: verify real activity (live processes, file changes, new output) before treating a wait as a hang, intervene on confirmed stalls (reporting confirmed stall duration), and stop monitoring timers when watched work ends.
 
 ## Questions and authority
 

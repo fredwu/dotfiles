@@ -23,7 +23,7 @@ Honor an explicit output path, and report a conflict instead of overwriting. Oth
 
 ## Coordinate agents
 
-Keep end-to-end reasoning, decisions, and plan writing in the main agent. Delegation is optional; use it when independent research, verification, or context isolation justifies handoff cost, under `AGENTS.md` and [Subagent roles and reasoning](../execute-plan/references/subagent-reasoning.md) (which owns T3 `delegate_task` vs native subagent selection). Good assignments are independent evidence questions or separate components with stable interfaces. Do not substitute external reviewer services.
+Keep end-to-end reasoning, decisions, and plan writing in the main agent. Proactively parallelize independent research, verification, or context-isolated investigation with subagents—launching independent workers together in the same turn—under `AGENTS.md` and [Subagent roles and reasoning](../execute-plan/references/subagent-reasoning.md) (which owns T3 `delegate_task` vs native subagent selection); keep tightly coupled or small lookups in one loop. Good assignments are independent evidence questions or separate components with stable interfaces. Do not substitute external reviewer services.
 
 Give each agent the outcome, a precise question, scope, relevant requirements and decisions, dependencies, acceptance criteria, and all read-only, authority, and original-planning exclusions. Ask for a compact result with source locations, evidence, assumptions, gaps, and exact check results. Continue non-overlapping work while agents run, reuse their evidence, and duplicate investigation only for deliberate corroboration.
 
