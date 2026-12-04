@@ -71,11 +71,14 @@ passed = 0
 failed = 0
 
 def run_hook(payload, env_extra=None):
-    # Clean ambient Claude/T3/Paseo env so tests control interactivity deterministically
+    # Clean ambient Claude/T3/Paseo/Orca env so tests control interactivity deterministically
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("CLAUDE_") and not k.startswith("PRE_TOOL_GUARD_") and not k.startswith("PASEO_")
+        if not k.startswith("CLAUDE_")
+        and not k.startswith("PRE_TOOL_GUARD_")
+        and not k.startswith("PASEO_")
+        and not k.startswith("ORCA_")
     }
     if env_extra:
         env.update(env_extra)
@@ -257,6 +260,12 @@ check("deny in Paseo session with bare PASEO_AGENT_ID", "deny", mk("mise exec --
 check("deny in Paseo session with sdk-cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
 check("deny in Paseo session even with cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "cli"})
 check("deny in Paseo child session", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ATTENDED": "0"})
+check("deny in Orca structured chat with orca entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_STRUCTURED_SESSION": "1", "ORCA_AGENT_SESSION_ID": "sess-123", "CLAUDE_CODE_ENTRYPOINT": "orca"})
+check("deny in Orca structured session even with cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_STRUCTURED_SESSION": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"})
+check("deny in Orca session with bare ORCA_AGENT_SESSION_ID", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_AGENT_SESSION_ID": "sess-123", "CLAUDE_CODE_ENTRYPOINT": "cli"})
+check("deny in Orca terminal agent launch (scrub-safe ORCA_AGENT_LAUNCH)", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_TERMINAL_HANDLE": "term_123", "ORCA_AGENT_LAUNCH": "tok-123", "CLAUDE_CODE_ENTRYPOINT": "cli"})
+check("deny in Orca terminal agent launch (ORCA_AGENT_LAUNCH_TOKEN)", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_TERMINAL_HANDLE": "term_123", "ORCA_AGENT_LAUNCH_TOKEN": "tok-123", "CLAUDE_CODE_ENTRYPOINT": "cli"})
+check("ask in plain Orca user shell tab with interactive CLI", "ask", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"ORCA_TERMINAL_HANDLE": "term_123", "ORCA_PANE_KEY": "tab-1:leaf-1", "ORCA_WORKTREE_ID": "repo::/tmp/repo", "ORCA_CLI_COMMAND": "/Applications/Orca.app/Contents/Resources/bin/orca", "CLAUDE_CODE_ENTRYPOINT": "cli"})
 
 # 7. Malformed policy / bad schema / malformed hook payload fail closed
 check("deny malformed JSON policy", "deny", mk("ls", cwd=repo_bad), INTERACTIVE_CLI, "Malformed guardrails policy")

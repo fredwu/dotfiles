@@ -1900,6 +1900,21 @@ def can_prompt_interactively(payload):
     # distinguishing attended-session marker; fail closed before checking CLAUDE_CODE_ENTRYPOINT.
     if os.environ.get("PASEO_AGENT_ID"):
         return False
+    # Orca injects structured-session and agent-launch markers identically on attended agent runs,
+    # orchestrated workers, and scheduled automations without an attended-session marker (and
+    # terminal-mode agent launches retain CLAUDE_CODE_ENTRYPOINT=cli); fail closed before checking
+    # CLAUDE_CODE_ENTRYPOINT. Plain user shell tabs in Orca set ORCA_TERMINAL_HANDLE / ORCA_PANE_KEY
+    # without agent-launch or structured-session markers.
+    if any(
+        os.environ.get(var)
+        for var in (
+            "ORCA_STRUCTURED_SESSION",
+            "ORCA_AGENT_SESSION_ID",
+            "ORCA_AGENT_LAUNCH",
+            "ORCA_AGENT_LAUNCH_TOKEN",
+        )
+    ):
+        return False
 
     # Require positive evidence that an interactive human session can receive the prompt.
     entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")

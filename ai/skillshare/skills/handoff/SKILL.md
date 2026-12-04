@@ -12,7 +12,7 @@ Capture verified session state into a short handoff file so work can resume clea
 ## When to hand off vs. fork
 
 - **Phase or stage boundary (fresh session):** Write a handoff file when moving between major stages (such as planning → execution or between heavy phases) and the user wants a clean context window instead of compacting.
-- **Parallel track (session fork):** When a second independent track branches off mid-session (such as visual polish, docs, or a side investigation that benefits from already-loaded context), use the active host's fork control (see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md)) rather than running unrelated tracks sequentially in one context; when the host only exposes user-side forking, recommend it or write a handoff file instead.
+- **Parallel track (session fork):** When a second independent track branches off mid-session (such as visual polish, docs, or a side investigation that benefits from already-loaded context), use the active host's fork control (see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md)) rather than running unrelated tracks sequentially in one context; when the host has no agent-callable fork control, recommend its UI fork control or write a handoff file instead.
 
 ## Write the handoff file
 

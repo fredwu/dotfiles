@@ -4,7 +4,7 @@ Use this policy for every external or orchestrated delegated review (and ACP fal
 
 ## Select the runtime
 
-Prefer the active host orchestrator whenever one is available and can satisfy the requested provider and its required review/safety constraints under [Host runtime adapters](../../execute-plan/references/host-runtimes/index.md). Missing tools alone do not prove an orchestrator is unavailable; load deferred tools and check the active adapter's supported bridge as that index and adapter describe.
+Prefer the active host orchestrator whenever one is available and can satisfy the requested provider and its required review/safety constraints under [Host runtime adapters](../../execute-plan/references/host-runtimes/index.md). Missing tools alone do not prove an orchestrator is unavailable; load deferred MCP tools or check the active adapter's supported CLI/bridge as that index and adapter describe.
 
 If no host orchestrator is available, reachable, or able to satisfy the requested provider and constraints, use the harness's [ACP fallback](../../execute-plan/references/host-runtimes/acp-fallback.md) and state the reason. Keep the same provider, model, options, repository, and scope, and confirm that earlier work stopped (or was never created) before launching a replacement. If ACP cannot keep these, report the limit. Do not substitute a provider.
 
