@@ -296,7 +296,7 @@ if os.path.exists(os.path.join(hourbun, ".claude", "guardrails.json")):
     check("hourbun: deny docker compose -f down --volumes", "deny", mk("docker compose -f docker-compose.yaml down --volumes", cwd=hourbun), INTERACTIVE_CLI)
     check("hourbun: deny docker volume rm hourbun_db", "deny", mk("docker volume rm hourbun_db", cwd=hourbun), INTERACTIVE_CLI)
     check("hourbun: ask docker volume rm other", "ask", mk("docker volume rm old_pg15_vol", cwd=hourbun), INTERACTIVE_CLI)
-    check("hourbun: ask flyctl -a hourbun deploy", "ask", mk("flyctl -a hourbun deploy", cwd=hourbun), INTERACTIVE_CLI)
+    check("hourbun: allow flyctl -a hourbun deploy", "allow", mk("flyctl -a hourbun deploy", cwd=hourbun), INTERACTIVE_CLI)
     check("hourbun: ask fly pg connect", "ask", mk("fly pg connect", cwd=hourbun), INTERACTIVE_CLI)
     check("hourbun: allow hourbun.backup", "allow", mk("mise exec -- mix hourbun.backup", cwd=hourbun), INTERACTIVE_CLI)
     check("hourbun: allow scripts/verify changed", "allow", mk("./scripts/verify changed", cwd=hourbun), INTERACTIVE_CLI)
@@ -310,7 +310,7 @@ if os.path.exists(os.path.join(inspiria, ".claude", "guardrails.json")):
     check("inspiria: allow mix phx.gen.secret 32", "allow", mk("mix phx.gen.secret 32", cwd=inspiria), INTERACTIVE_CLI)
     check("inspiria: allow direnv mix phx.gen.secret 32", "allow", mk("direnv exec . mix phx.gen.secret 32", cwd=inspiria), INTERACTIVE_CLI)
     check("inspiria: allow mix ecto.reset", "allow", mk("mix ecto.reset", cwd=inspiria), INTERACTIVE_CLI)
-    check("inspiria: ask flyctl deploy", "ask", mk("flyctl deploy", cwd=inspiria), INTERACTIVE_CLI)
+    check("inspiria: allow flyctl deploy", "allow", mk("flyctl deploy", cwd=inspiria), INTERACTIVE_CLI)
     check("inspiria: ask fly -a inspiria pg connect", "ask", mk("fly -a inspiria pg connect", cwd=inspiria), INTERACTIVE_CLI)
 
 def require_policy(repo_path, label):
