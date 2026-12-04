@@ -4,11 +4,11 @@ Use this policy for every external or orchestrated delegated review (and ACP fal
 
 ## Select the runtime
 
-Prefer [T3's orchestrator](t3-runtime.md) whenever it is available, in any host harness. Missing tools alone do not prove that it is unavailable; check as that reference describes.
+Prefer the active host orchestrator whenever one is available and can satisfy the requested provider and its required review/safety constraints under [Host runtime adapters](../../execute-plan/references/host-runtimes/index.md). Missing tools alone do not prove an orchestrator is unavailable; load deferred tools and check the active adapter's supported bridge as that index and adapter describe.
 
-If T3 orchestration is absent, unsupported, or confirmed unavailable, use the harness's [ACP client](acp-runtime.md) and state the reason. Keep the same provider, model, options, repository, and scope, and confirm that earlier work stopped before you launch a replacement. If ACP cannot keep these, report the limit. Do not substitute a provider.
+If no host orchestrator is available, reachable, or able to satisfy the requested provider and constraints, use the harness's [ACP fallback](../../execute-plan/references/host-runtimes/acp-fallback.md) and state the reason. Keep the same provider, model, options, repository, and scope, and confirm that earlier work stopped (or was never created) before launching a replacement. If ACP cannot keep these, report the limit. Do not substitute a provider.
 
-Model-capacity, rate-limit, and provider API errors do not make T3 unavailable. Retry them in the same round under the recovery policy (`code-review-loop/references/failure-recovery.md`). Do not change ambient configuration or transfer credentials.
+Model-capacity, rate-limit, and provider API errors do not make a host orchestrator unavailable. Retry them in the same round under the recovery policy (`code-review-loop/references/failure-recovery.md`). Do not change ambient configuration or transfer credentials.
 
 For every launch, apply [Reviewer model and effort](reviewer-settings.md).
 
@@ -20,7 +20,7 @@ For loop rounds, keep the inter-round brief concise: state whether the round is 
 
 ## Run and assess
 
-Keep the source unchanged during the review. Choose a time budget from scope and complexity, keep task handles, and wait on the same work; in a multi-reviewer review or panel round, launch active reviewers in parallel and wait for all active reviewers before merging findings or editing. A tool timeout or silence alone does not prove failure; do not start duplicate work. Stop and join owned work before edits or a replacement launch.
+Keep the source unchanged during the review. Whenever a review runtime or effective mode does not enforce a read-only filesystem sandbox (including assignment-only or workspace-write review modes across any host orchestrator or ACP fallback), capture a pre-launch fingerprint covering tracked Git state plus content hashes of explicitly reviewed files and in-scope untracked/ignored files (such as `.local/`), and compare it after the review; report or block if the target changed during review. Choose a time budget from scope and complexity, keep task handles, and wait on the same work; in a multi-reviewer review or panel round, launch active reviewers in parallel and wait for all active reviewers before merging findings or editing. A tool timeout or silence alone does not prove failure; do not start duplicate work. Stop and join owned work before edits or a replacement launch.
 
 Assess the content under the shared skills. Prose, Markdown, and structured output are all valid; missing bookkeeping does not need a retry or another model call. Keep useful partial findings and state material coverage gaps. Transport completion does not prove a clean review.
 

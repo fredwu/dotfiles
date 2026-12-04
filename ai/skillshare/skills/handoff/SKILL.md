@@ -12,7 +12,7 @@ Capture verified session state into a short handoff file so work can resume clea
 ## When to hand off vs. fork
 
 - **Phase or stage boundary (fresh session):** Write a handoff file when moving between major stages (such as planning → execution or between heavy phases) and the user wants a clean context window instead of compacting.
-- **Parallel track (session fork):** When a second independent track branches off mid-session (such as visual polish, docs, or a side investigation that benefits from already-loaded context), fork the thread (`t3_thread_transfer` with `action: "fork"` in T3 Code, or the harness's fork control) rather than running unrelated tracks sequentially in one context.
+- **Parallel track (session fork):** When a second independent track branches off mid-session (such as visual polish, docs, or a side investigation that benefits from already-loaded context), use the active host's fork control (see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md)) rather than running unrelated tracks sequentially in one context; when the host only exposes user-side forking, recommend it or write a handoff file instead.
 
 ## Write the handoff file
 
@@ -22,7 +22,7 @@ Capture verified session state into a short handoff file so work can resume clea
 
 ## Finish
 
-Link the saved handoff file and give a concise one-line resume prompt in the active harness's invocation syntax (for example `/...` in Claude/T3 or `$...` in Codex):
+Link the saved handoff file and give a concise one-line resume prompt in the active harness's invocation syntax (for example `/...` in slash-command harnesses or `$...` in Codex; see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md)):
 - Mid-`ship-plan` Stages 1–3 (before execution starts): route back to `ship-plan` (for example `/ship-plan .local/261126-handoff-<topic>.md` or `$ship-plan .local/261126-handoff-<topic>.md`) so pending plan review or plan `final-pass` is not bypassed.
 - Stage 4 or standalone `execute-plan`: route to `execute-plan` (for example `/execute-plan .local/261126-handoff-<topic>.md` or `$execute-plan .local/261126-handoff-<topic>.md`).
 - Other work: give a direct resume line (for example `Resume from .local/261126-handoff-<topic>.md`).

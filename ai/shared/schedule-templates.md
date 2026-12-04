@@ -1,6 +1,6 @@
 # Pre-Check-Gated Scheduled Task Templates
 
-Draft-only templates for optional recurring T3 Code `/schedule` tasks. None are enabled automatically; activate only the ones you want, and delete any routine whose output you did not act on over the last month.
+Draft-only templates for optional recurring scheduled tasks (use the active host scheduler, local-time timezone handling, and draft-retention settings in `execute-plan/references/host-runtimes/index.md`). None are enabled automatically; activate only the ones you want, and delete any routine whose output you did not act on over the last month.
 
 Every scheduled routine must follow three rules:
 1. **Deterministic pre-check first:** compare a cheap signal (git HEAD, `mix hex.audit`, outdated deps count, CI status) against stored state; if unchanged or clean, log `no_change` and stop immediately without exploring.

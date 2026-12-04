@@ -1896,6 +1896,10 @@ def can_prompt_interactively(payload):
         return False
     if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
         return False
+    # Paseo sets PASEO_AGENT_ID identically on attended, child, and scheduled runs without a
+    # distinguishing attended-session marker; fail closed before checking CLAUDE_CODE_ENTRYPOINT.
+    if os.environ.get("PASEO_AGENT_ID"):
+        return False
 
     # Require positive evidence that an interactive human session can receive the prompt.
     entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")

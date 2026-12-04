@@ -1,0 +1,31 @@
+# Host runtime adapters
+
+Single source of truth for IDE-specific tools, parameters, and transport mechanics. Custom skills and shared policies (`ai/shared/`) express rules in capability terms and route here for host-specific details.
+
+Load only the adapter that matches the active host for the capability you need.
+
+## Detect per capability
+
+Resolve support and fallback **independently per requested capability** (orchestration, browser/HTML preview, session fork/handoff, schedules). A visible tool for one capability (such as a browser preview tool) does not prove another capability (such as orchestration) is available.
+
+Before classifying a host's orchestration MCP tools as absent or filtered:
+
+1. Check listed tools and load/probe deferred MCP tools once where the harness defers tools (for example via tool search or a capabilities probe).
+2. If orchestration tools remain hidden or filtered, follow the matching adapter's host-bridge check and verify caller, daemon, and target reachability.
+3. If no host orchestrator can reach, run, and satisfy the required review/safety constraints for the requested provider, use native harness subagent controls (for eligible same-provider work) or [ACP fallback](acp-fallback.md) (for cross-provider reviews). Do not substitute providers.
+
+## Adapter matrix
+
+| Host | Detection signals | Orchestration | Static HTML / Browser | Fork / Handoff | Schedules | Adapter |
+| --- | --- | --- | --- | --- | --- | --- |
+| **T3 Code** | `orchestrator_capabilities` / `delegate_task` (or T3 host bridge), `html_preview` / `preview_*`, `t3_thread_transfer` | `delegate_task` + `orchestrator_capabilities` | `html_preview` (static PNG); `preview_*` / `preview_recording_*` (`default` / `incognito`) | `t3_thread_transfer` (`action: "fork"`) | `/schedule` | [t3-code.md](t3-code.md) |
+| **Paseo** | `mcp__paseo__*` / `mcp_paseo_*` (after loading deferred tools), or `PASEO_AGENT_ID` + reachable `paseo` CLI | `create_agent` + `list_providers`/`list_models` (or `paseo` CLI bridge) | Playwright for static HTML / unasked checks; optional `browser_*` when enabled & requested | User `/side` (no agent fork tool); durable state packet vs. `paseo-handoff` | `create_schedule` / `paseo schedule create` (explicit local `timezone` + `archiveOnFinish: false`) | [paseo.md](paseo.md) |
+| **No host orchestrator / Fallback** | Neither host supports the requested capability or provider | Native harness subagents; [ACP fallback](acp-fallback.md) for cross-provider reviews | Playwright CLI / `chrome-devtools` | Harness fork control or `.local/YYMMDD-handoff-*.md` | Host cron / scheduler | [acp-fallback.md](acp-fallback.md) |
+
+## Adding a new IDE
+
+To add another agent IDE later without editing custom `SKILL.md` files:
+
+1. Add `<ide>.md` in this directory covering the five capability slots: orchestration & review delegation, static HTML & browser verification, session fork & handoff, scheduled tasks, and known limits.
+2. Add one row to the adapter matrix above.
+3. If Claude Code runs inside that IDE with `ai/hooks/pre-tool-guard.sh`, verify its interactive vs. child/scheduled environment variables before updating `can_prompt_interactively` and `ai/hooks/test_pre_tool_guard.sh`.

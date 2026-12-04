@@ -29,4 +29,4 @@ Once every reviewer assigned to a round has either completed its inspection or b
 
 ## Transport coordination
 
-Track round and attempt separately. T3 launch keys and task replacement follow [T3 Code review coordination](../../code-review/references/t3-runtime.md); with ACP, use a fresh session after a confirmed failure. A permitted transport fallback stays in the same round and attempt budget.
+Track round and attempt separately. Host-orchestrator launch correlation, duplicate reconciliation, and task replacement follow the active adapter in [Host runtime adapters](../../execute-plan/references/host-runtimes/index.md); with [ACP fallback](../../execute-plan/references/host-runtimes/acp-fallback.md), use a fresh session after a confirmed failure. A permitted transport fallback stays in the same round and attempt budget.

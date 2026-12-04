@@ -71,8 +71,12 @@ passed = 0
 failed = 0
 
 def run_hook(payload, env_extra=None):
-    # Clean ambient Claude/T3 env so tests control interactivity deterministically
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_") and not k.startswith("PRE_TOOL_GUARD_")}
+    # Clean ambient Claude/T3/Paseo env so tests control interactivity deterministically
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("CLAUDE_") and not k.startswith("PRE_TOOL_GUARD_") and not k.startswith("PASEO_")
+    }
     if env_extra:
         env.update(env_extra)
     t0 = time.perf_counter()
@@ -249,6 +253,10 @@ check("deny with unknown mode", "deny", mk("mise exec -- mix hourbun.restore a.d
 check("deny with agent_id", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default", extra={"agent_id": "sub-1"}), INTERACTIVE_CLI)
 check("deny with agent_type", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default", extra={"agent_type": "Explore"}), INTERACTIVE_CLI)
 check("deny with sdk-cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
+check("deny in Paseo session with bare PASEO_AGENT_ID", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123"})
+check("deny in Paseo session with sdk-cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
+check("deny in Paseo session even with cli entrypoint", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "cli"})
+check("deny in Paseo child session", "deny", mk("mise exec -- mix hourbun.restore a.dump", mode="default"), {"PASEO_AGENT_ID": "agent-123", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ATTENDED": "0"})
 
 # 7. Malformed policy / bad schema / malformed hook payload fail closed
 check("deny malformed JSON policy", "deny", mk("ls", cwd=repo_bad), INTERACTIVE_CLI, "Malformed guardrails policy")
