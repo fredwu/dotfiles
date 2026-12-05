@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ship It"
+  short_description: "Commit, push, monitor CI (fixing failures), and deploy"
+  default_prompt: "Use $ship-it to commit any remaining changes, push the branch, monitor CI and fix any failures at the root cause, and deploy."
+policy:
+  allow_implicit_invocation: false
