@@ -975,6 +975,21 @@ JSON
   }
 }
 JSON
+  mkdir -p "$HOME/.gemini/config"
+  cat > "$HOME/.gemini/config/hooks.json" <<'JSON'
+{
+  "orca-status": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "echo orca-agy", "timeout": 10}
+        ]
+      }
+    ]
+  }
+}
+JSON
   python3 - "$HOME/.codex/config.toml" <<'PY'
 import sys
 content = (
@@ -1017,11 +1032,13 @@ PY
   cp "$HOME/.codex/config.toml" "$HOME/codex.after1"
   cp "$HOME/.codex/hooks.json" "$HOME/codex-hooks.after1"
   cp "$HOME/.gemini/settings.json" "$HOME/gemini.after1"
+  cp "$HOME/.gemini/config/hooks.json" "$HOME/agy-hooks.after1"
   install_dotfiles >/dev/null
   cmp -s "$HOME/claude.after1" "$HOME/.claude/settings.json" || fail "second install should not rewrite Claude settings.json"
   cmp -s "$HOME/codex.after1" "$HOME/.codex/config.toml" || fail "second install should not rewrite Codex config.toml"
   cmp -s "$HOME/codex-hooks.after1" "$HOME/.codex/hooks.json" || fail "second install should not rewrite Codex hooks.json"
   cmp -s "$HOME/gemini.after1" "$HOME/.gemini/settings.json" || fail "second install should not rewrite Gemini settings.json"
+  cmp -s "$HOME/agy-hooks.after1" "$HOME/.gemini/config/hooks.json" || fail "second install should not rewrite Antigravity hooks.json"
   assert_eq 0 "$(find "$DOTFILES_BACKUP_ROOT" -type f 2>/dev/null | awk 'END { print NR + 0 }')" \
     "repeat install should create zero backups"
 
@@ -1064,6 +1081,15 @@ assert any("rtk-hook-gemini.sh" in h.get("command", "") for h in gem_hooks), gem
 gem_guard = [h for h in gem_hooks if "pre-tool-guard.sh" in h.get("command", "") and "--harness gemini" in h.get("command", "")]
 assert len(gem_guard) == 1 and gem_guard[0]["timeout"] == 10000, gem_guard
 assert os.path.islink(os.path.join(home, ".gemini/hooks/pre-tool-guard.sh"))
+
+# Antigravity hooks.json preserves orca-status and adds named pre-tool-guard for run_command with seconds timeout
+with open(os.path.join(home, ".gemini/config/hooks.json"), "r", encoding="utf-8") as f:
+    agy_hooks = json.load(f)
+assert agy_hooks["orca-status"]["PreToolUse"][0]["hooks"][0]["command"] == "echo orca-agy", agy_hooks
+agy_pre = agy_hooks["pre-tool-guard"]["PreToolUse"]
+assert len(agy_pre) == 1 and agy_pre[0]["matcher"] == "run_command", agy_pre
+agy_cmd = agy_pre[0]["hooks"][0]
+assert agy_cmd["type"] == "command" and "--harness antigravity" in agy_cmd["command"] and agy_cmd["timeout"] == 10, agy_cmd
 
 # Codex hooks.json keeps Orca at index 0, preserves unrelated Edit wrapper at index 1, and appends Bash guard at trailing index 2
 with open(os.path.join(home, ".codex/hooks.json"), "r", encoding="utf-8") as f:
@@ -1147,7 +1173,105 @@ PY
   assert_false "install_ai_links must not write hooks.json through restored legacy codex symlink" test -e "$fake_root/ai/codex/hooks.json"
   assert_false "install_ai_links must not write config.toml through restored legacy codex symlink" test -e "$fake_root/ai/codex/config.toml"
   assert_false "install_ai_links must not write settings.json through restored legacy gemini symlink" test -e "$fake_root/ai/gemini/settings.json"
+  assert_false "install_ai_links must not write config/hooks.json through restored legacy gemini symlink" test -e "$fake_root/ai/gemini/config/hooks.json"
   rm -rf "$ai_fail_home" "$fake_root"
+
+  # Verify malformed JSON and invalid-schema Antigravity hooks.json fail independently in a clean HOME and stay untouched
+  local agy_home="$TEST_SUITE_ROOT/agy-isolated-home"
+  mkdir -p "$agy_home/.gemini/config"
+  (
+    HOME="$agy_home"
+    XDG_CONFIG_HOME="$agy_home/xdg"
+    export HOME XDG_CONFIG_HOME
+
+    # 1. Invalid JSON syntax
+    printf '{broken agy json\n' > "$HOME/.gemini/config/hooks.json"
+    if install_dotfiles > "$HOME/bad-agy-json.out" 2>&1; then
+      fail "install_dotfiles should return non-zero when Antigravity hooks.json has invalid JSON"
+    fi
+    assert_eq '{broken agy json' "$(cat "$HOME/.gemini/config/hooks.json")" "malformed Antigravity hooks.json must stay untouched"
+    assert_true "malformed warning should name .gemini/config/hooks.json" grep -Fq '.gemini/config/hooks.json' "$HOME/bad-agy-json.out"
+
+    # 2. Valid JSON with invalid schema: explicit null guard entry
+    printf '{"pre-tool-guard": null}\n' > "$HOME/.gemini/config/hooks.json"
+    if install_dotfiles > "$HOME/bad-agy-null.out" 2>&1; then
+      fail "install_dotfiles should return non-zero when pre-tool-guard is null"
+    fi
+    assert_eq '{"pre-tool-guard": null}' "$(cat "$HOME/.gemini/config/hooks.json")" "null pre-tool-guard must stay untouched"
+
+    # 3. Valid JSON with invalid schema variants: non-object root, non-object item, non-bool enabled, non-list PreToolUse, non-string matcher, missing hooks, non-list hooks, non-object handler
+    for bad_payload in \
+      '[]' \
+      '{"pre-tool-guard": {"PreToolUse": [false]}}' \
+      '{"pre-tool-guard": {"enabled": "no", "PreToolUse": []}}' \
+      '{"pre-tool-guard": {"PreToolUse": {}}}' \
+      '{"pre-tool-guard": {"PreToolUse": [{"matcher": 123, "hooks": []}]}}' \
+      '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command"}]}}' \
+      '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": "bad"}]}}' \
+      '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [123]}]}}'; do
+      printf '%s\n' "$bad_payload" > "$HOME/.gemini/config/hooks.json"
+      if install_dotfiles > "$HOME/bad-agy-schema.out" 2>&1; then
+        fail "install_dotfiles should return non-zero for invalid Antigravity schema: $bad_payload"
+      fi
+      assert_eq "$bad_payload" "$(cat "$HOME/.gemini/config/hooks.json")" "schema-invalid Antigravity hooks.json must stay untouched: $bad_payload"
+    done
+
+    # 4. Preserve user enabled=false, existing '*' matcher without duplicating, raise short timeout (<10s -> 10s), keep >=10s (15s), and preserve 0600 permissions
+    cat > "$HOME/.gemini/config/hooks.json" <<JSON
+{
+  "pre-tool-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "$HOME/.gemini/hooks/pre-tool-guard.sh", "timeout": 15}
+        ]
+      }
+    ]
+  }
+}
+JSON
+    chmod 600 "$HOME/.gemini/config/hooks.json"
+    install_dotfiles >/dev/null
+    python3 - "$HOME/.gemini/config/hooks.json" <<'PY'
+import json, os, stat, sys
+p = sys.argv[1]
+assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, oct(os.stat(p).st_mode)
+d = json.load(open(p))
+g = d["pre-tool-guard"]
+assert g["enabled"] is False, g
+assert len(g["PreToolUse"]) == 1 and g["PreToolUse"][0]["matcher"] == "*", g
+h = g["PreToolUse"][0]["hooks"][0]
+assert "--harness antigravity" in h["command"] and h["timeout"] == 15, h
+PY
+
+    # 5. Short timeout (<10s) raised to 10s; non-matching matcher ('read_file') still appends run_command group
+    cat > "$HOME/.gemini/config/hooks.json" <<JSON
+{
+  "pre-tool-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {"type": "command", "command": "$HOME/.gemini/hooks/pre-tool-guard.sh", "timeout": 5}
+        ]
+      }
+    ]
+  }
+}
+JSON
+    install_dotfiles >/dev/null
+    python3 - "$HOME/.gemini/config/hooks.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+pre = d["pre-tool-guard"]["PreToolUse"]
+assert len(pre) == 2, pre
+assert pre[0]["matcher"] == "read_file" and pre[0]["hooks"][0]["timeout"] == 10, pre[0]
+assert pre[1]["matcher"] == "run_command" and pre[1]["hooks"][0]["timeout"] == 10 and "--harness antigravity" in pre[1]["hooks"][0]["command"], pre[1]
+PY
+  )
+  rm -rf "$agy_home"
 
   # Verify HOME containing an apostrophe generates valid shell-quoted hook commands
   local apos_home="$TEST_SUITE_ROOT/o'brien"
@@ -1170,6 +1294,11 @@ for rel, ev, flag in [
     assert len(cmds) == 1, (rel, cmds)
     parsed = shlex.split(cmds[0])
     assert parsed[1:] == ["--harness", flag] and os.path.exists(parsed[0]), parsed
+agy_d = json.load(open(os.path.join(h, ".gemini/config/hooks.json")))
+agy_cmds = [x["command"] for g in agy_d["pre-tool-guard"]["PreToolUse"] for x in g["hooks"] if "--harness antigravity" in x["command"]]
+assert len(agy_cmds) == 1, agy_cmds
+agy_parsed = shlex.split(agy_cmds[0])
+assert agy_parsed[1:] == ["--harness", "antigravity"] and os.path.exists(agy_parsed[0]), agy_parsed
 PY
   )
   rm -rf "$apos_home"

@@ -247,6 +247,152 @@ if changed:
 PY
 }
 
+ensure_antigravity_pre_tool_guard_registered() {
+  local hooks_file="$HOME/.gemini/config/hooks.json"
+  local hook_path="$HOME/.gemini/hooks/pre-tool-guard.sh"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipping Antigravity hook registration at $hooks_file"
+    return 2
+  fi
+
+  python3 - "$hooks_file" "$hook_path" <<'PY'
+import json, os, re, shlex, stat, sys, tempfile
+
+hooks_path, hook_path = sys.argv[1], sys.argv[2]
+hook_cmd = f"{shlex.quote(hook_path)} --harness antigravity"
+managed_cmds = {
+    hook_cmd,
+    f"'{hook_path}' --harness antigravity",
+    shlex.quote(hook_path),
+    f"'{hook_path}'",
+    hook_path,
+}
+
+data = {}
+if os.path.exists(hooks_path):
+    try:
+        with open(hooks_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} is not a JSON object; skipping Antigravity pre-tool-guard hook registration\n")
+            sys.exit(2)
+        data = loaded
+    except Exception as exc:
+        sys.stderr.write(f"[dotfiles] warning: could not parse {hooks_path} ({exc}); skipping Antigravity pre-tool-guard hook registration\n")
+        sys.exit(2)
+
+# Validate existing "pre-tool-guard" schema strictly before mutating or writing.
+if "pre-tool-guard" in data:
+    guard_entry = data["pre-tool-guard"]
+    if not isinstance(guard_entry, dict):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard' is not a JSON object; skipping Antigravity pre-tool-guard hook registration\n")
+        sys.exit(2)
+else:
+    guard_entry = None
+
+if guard_entry is not None and "enabled" in guard_entry and not isinstance(guard_entry["enabled"], bool):
+    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.enabled' is not a boolean; skipping Antigravity pre-tool-guard hook registration\n")
+    sys.exit(2)
+
+if guard_entry is not None and "PreToolUse" in guard_entry:
+    pre_list = guard_entry["PreToolUse"]
+    if not isinstance(pre_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.PreToolUse' is not a JSON list; skipping Antigravity pre-tool-guard hook registration\n")
+        sys.exit(2)
+    for entry in pre_list:
+        if not isinstance(entry, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.PreToolUse' contains a non-object entry; skipping Antigravity pre-tool-guard hook registration\n")
+            sys.exit(2)
+        if "matcher" in entry and not isinstance(entry["matcher"], str):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.PreToolUse[].matcher' is not a string; skipping Antigravity pre-tool-guard hook registration\n")
+            sys.exit(2)
+        if "hooks" not in entry or not isinstance(entry["hooks"], list):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.PreToolUse[].hooks' is not a JSON list; skipping Antigravity pre-tool-guard hook registration\n")
+            sys.exit(2)
+        for h in entry["hooks"]:
+            if not isinstance(h, dict):
+                sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'pre-tool-guard.PreToolUse[].hooks' contains a non-object handler; skipping Antigravity pre-tool-guard hook registration\n")
+                sys.exit(2)
+else:
+    pre_list = None
+
+changed = False
+if guard_entry is None:
+    guard_entry = {}
+    data["pre-tool-guard"] = guard_entry
+    changed = True
+if pre_list is None:
+    pre_list = []
+    guard_entry["PreToolUse"] = pre_list
+    changed = True
+
+# Antigravity hook timeouts are in seconds (default 30s); keep >= 10s so the 7s guard
+# supervisor always fires and emits strict deny JSON before the host times out fail-open.
+AGY_TIMEOUT_SEC = 10
+
+def matcher_covers_run_command(matcher):
+    if matcher in ("", "*", "run_command"):
+        return True
+    try:
+        return re.fullmatch(matcher, "run_command") is not None
+    except re.error:
+        return False
+
+found = False
+for entry in pre_list:
+    covers_shell = matcher_covers_run_command(entry.get("matcher", ""))
+    for h in entry["hooks"]:
+        if str(h.get("command", "")).strip() in managed_cmds:
+            if covers_shell:
+                found = True
+            if h.get("type") != "command":
+                h["type"] = "command"
+                changed = True
+            if h.get("command") != hook_cmd:
+                h["command"] = hook_cmd
+                changed = True
+            cur_to = h.get("timeout")
+            if not isinstance(cur_to, int) or isinstance(cur_to, bool) or cur_to < AGY_TIMEOUT_SEC:
+                h["timeout"] = AGY_TIMEOUT_SEC
+                changed = True
+
+if not found:
+    pre_list.append({
+        "matcher": "run_command",
+        "hooks": [
+            {
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": AGY_TIMEOUT_SEC,
+            }
+        ],
+    })
+    changed = True
+
+if changed:
+    target_path = os.path.realpath(hooks_path) if os.path.islink(hooks_path) else hooks_path
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    orig_mode = stat.S_IMODE(os.stat(target_path).st_mode) if os.path.exists(target_path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(prefix=".hooks.json.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+PY
+}
+
 ensure_codex_pre_tool_guard_registered() {
   local hooks_path="$HOME/.codex/hooks.json"
   local hook_path="$HOME/.codex/hooks/pre-tool-guard.sh"
@@ -715,6 +861,7 @@ install_ai_links() {
   if [[ "$gemini_ok" -eq 1 ]]; then
     if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.gemini/hooks/pre-tool-guard.sh"; then
       ensure_gemini_pre_tool_guard_registered || reconcile_status=1
+      ensure_antigravity_pre_tool_guard_registered || reconcile_status=1
     else
       reconcile_status=1
     fi

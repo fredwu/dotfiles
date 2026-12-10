@@ -71,7 +71,7 @@ passed = 0
 failed = 0
 
 def run_hook(payload, env_extra=None, cli_args=None, protocol="claude"):
-    # Clean ambient Claude/T3/Paseo/Orca env so tests control interactivity deterministically
+    # Clean ambient Claude/T3/Paseo/Orca and agent-editor env so tests control interactivity deterministically
     env = {
         k: v
         for k, v in os.environ.items()
@@ -79,6 +79,7 @@ def run_hook(payload, env_extra=None, cli_args=None, protocol="claude"):
         and not k.startswith("PRE_TOOL_GUARD_")
         and not k.startswith("PASEO_")
         and not k.startswith("ORCA_")
+        and k not in ("GIT_EDITOR", "VISUAL", "EDITOR", "TERM")
     }
     if env_extra:
         env.update(env_extra)
@@ -96,7 +97,14 @@ def run_hook(payload, env_extra=None, cli_args=None, protocol="claude"):
     reason = ""
     if out:
         parsed = json.loads(out)
-        if protocol == "gemini":
+        if protocol == "antigravity":
+            # Antigravity parses stdout with strict protojson; pass-through must stay silent
+            # (never emit {"decision":"allow"}, which would bypass user permission prompts).
+            assert set(parsed.keys()) <= {"decision", "reason"}, f"unexpected Antigravity keys: {parsed}"
+            assert parsed["decision"] != "allow", f"Antigravity pass-through must not auto-approve: {parsed}"
+            decision = parsed["decision"]
+            reason = parsed.get("reason", "")
+        elif protocol == "gemini":
             decision = parsed["decision"]
             reason = parsed.get("reason", "")
         else:
@@ -680,7 +688,232 @@ check("codex: deny built-in hang tail -f", "deny", mk("tail -f /tmp/x", cwd=repo
 check("codex: non-string command fails closed", "deny", {"tool_name": "Bash", "cwd": repo_b, "tool_input": {"command": 42}}, t3_attended_env, "string", cli_args=["--harness", "codex"], protocol="codex")
 check("claude: missing tool_input fails closed with --harness claude", "deny", {"tool_name": "Bash", "cwd": repo_b}, INTERACTIVE_CLI, "tool_input", cli_args=["--harness", "claude"], protocol="claude")
 
-# Fail-closed exit code 2 on missing python3 or invalid --harness
+# Antigravity PreToolUse protocol tests (camelCase toolCall.args.CommandLine, strict protojson output, IsDaemon, Cwd, workspacePaths)
+def mk_agy(cmd, cwd=repo_b, tool_name="run_command", is_daemon=None, args_cwd=None, workspace_paths=None):
+    args = {"CommandLine": cmd}
+    if is_daemon is not None:
+        args["IsDaemon"] = is_daemon
+    if args_cwd is not None:
+        args["Cwd"] = args_cwd
+    p = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"id": "toolu_01", "name": tool_name, "args": args},
+    }
+    if cwd is not None:
+        p["cwd"] = cwd
+    if workspace_paths is not None:
+        p["workspacePaths"] = workspace_paths
+    return p
+
+check("antigravity: allow harmless run_command (neutral empty stdout)", "allow", mk_agy("ls -la", cwd=repo_b), {}, cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: auto-detect payload without --harness", "deny", mk_agy("tail -f /tmp/x", cwd=repo_b), {}, "[hang-unbounded-watch]", protocol="antigravity")
+check("antigravity: auto-detect PreToolUse missing toolCall fails closed", "deny", {"hookEventName": "PreToolUse", "cwd": repo_b}, {}, "toolCall", protocol="antigravity")
+check("antigravity: deny built-in hang tail -f", "deny", mk_agy("tail -f /tmp/x", cwd=repo_b), {}, "[hang-unbounded-watch]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: allow IsDaemon=True tail -f", "allow", mk_agy("tail -f /tmp/x", cwd=repo_b, is_daemon=True), {}, cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: deny non-boolean IsDaemon='true' tail -f", "deny", mk_agy("tail -f /tmp/x", cwd=repo_b, is_daemon="true"), {}, "[hang-unbounded-watch]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: IsDaemon=True still enforces repo_a policy", "deny", mk_agy("mise exec -- mix ecto.drop", cwd=repo_a, is_daemon=True), {}, "[no-ecto-drop]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: enforce repo_a require-mise", "deny", mk_agy("mix test", cwd=repo_a), {}, "[require-mise]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: args.Cwd resolves guarded repo_a policy", "deny", mk_agy("mix test", cwd=repo_b, args_cwd=repo_a), {}, "[require-mise]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: absolute args.Cwd works when payload cwd/workspacePaths omitted", "deny", mk_agy("mix test", cwd=None, args_cwd=repo_a), {}, "[require-mise]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: missing cwd and workspacePaths fails closed (no os.getcwd fallback)", "deny", mk_agy("ls -la", cwd=None), {}, "execution directory", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: relative payload cwd fails closed", "deny", mk_agy("ls -la", cwd="rel/dir"), {}, "absolute", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: tilde payload cwd fails closed", "deny", mk_agy("ls -la", cwd="~/project"), {}, "absolute", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: tilde workspacePaths[0] fails closed", "deny", mk_agy("ls -la", cwd=None, workspace_paths=["~/project"]), {}, "execution directory", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: URI args.Cwd fails closed", "deny", mk_agy("ls -la", cwd=repo_b, args_cwd="file:///tmp"), {}, "Cannot resolve", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: env-var args.Cwd fails closed", "deny", mk_agy("ls -la", cwd=repo_b, args_cwd="/tmp/$HOME"), {}, "Cannot resolve", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: non-absolute workspacePaths[0] URI fails closed", "deny", mk_agy("ls -la", cwd=None, workspace_paths=["file:///tmp/x"]), {}, "execution directory", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: workspacePaths fallback resolves repo_a policy when cwd omitted", "deny", mk_agy("mix test", cwd=None, workspace_paths=[repo_a]), {}, "[require-mise]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: ask fails closed to deny even with inherited Claude+T3 attended env", "deny", mk_agy("mise exec -- mix hourbun.restore a.dump", cwd=repo_a), t3_attended_env, "[ask-restore]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: allow non-shell tool without CommandLine when matcher is broad", "allow", {"hookEventName": "PreToolUse", "cwd": repo_a, "toolCall": {"id": "toolu_02", "name": "read_file", "args": {"Path": "/tmp/a"}}}, {}, cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: evaluate non-run_command tool when CommandLine is present", "deny", mk_agy("mix test", cwd=repo_a, tool_name="run_terminal_cmd"), {}, "[require-mise]", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: deny oversized padded CommandLine before hook timeout", "deny", mk_agy("echo " + ("a " * 35000) + "; mix ecto.drop", cwd=repo_a), {}, "size limit", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("claude: large 70KB heredoc is not blocked by Antigravity-only size cap", "allow", mk("cat <<'EOF'\n" + ("x" * 70000) + "\nEOF", cwd=repo_b), INTERACTIVE_CLI, cli_args=["--harness", "claude"], protocol="claude")
+check("antigravity: malformed JSON emits strict Antigravity deny JSON", "deny", "{not valid json", {}, "malformed", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: empty input fails closed", "deny", "", {}, "empty", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: missing toolCall fails closed", "deny", {"hookEventName": "PreToolUse", "cwd": repo_b}, {}, "toolCall", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: blank CommandLine fails closed", "deny", mk_agy("   ", cwd=repo_b), {}, "blank", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: non-string CommandLine fails closed", "deny", mk_agy(123, cwd=repo_b), {}, "string", cli_args=["--harness", "antigravity"], protocol="antigravity")
+check("antigravity: unknown CLI flag emits strict Antigravity deny JSON", "deny", mk_agy("ls", cwd=repo_b), {}, "unrecognized CLI argument", cli_args=["--harness", "antigravity", "--verbose"], protocol="antigravity")
+
+# Fail-closed exit code 2 on missing python3 (non-Antigravity) and strict JSON exit-0 deny on Antigravity (including noisy stdin-draining shim, missing timeout supervisor, SIGTERM interruption, and cumulative deadline)
+for label, args_l in [
+    ("missing python3 --harness antigravity", ["--harness", "antigravity"]),
+    ("missing python3 --harness=Antigravity", ["--harness=Antigravity"]),
+]:
+    rc_miss_agy = subprocess.run([hook, *args_l], input="{}", text=True, capture_output=True, env={"PATH": "/nonexistent", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
+    try:
+        agy_miss_json = json.loads(rc_miss_agy.stdout.strip())
+    except Exception:
+        agy_miss_json = {}
+    if rc_miss_agy.returncode == 0 and agy_miss_json.get("decision") == "deny" and "python3" in agy_miss_json.get("reason", "") and set(agy_miss_json.keys()) == {"decision", "reason"}:
+        passed += 1
+    else:
+        failed += 1
+        print(f"FAIL [{label}]: rc={rc_miss_agy.returncode} stdout={rc_miss_agy.stdout!r} stderr={rc_miss_agy.stderr!r}")
+
+# Missing timeout supervisor fails closed with strict deny JSON
+rc_no_to = subprocess.run([hook, "--harness", "antigravity"], input="{}", text=True, capture_output=True, env={"PATH": os.environ.get("PATH", ""), "PRE_TOOL_GUARD_NO_TIMEOUT_SUPERVISOR": "1"})
+try:
+    no_to_json = json.loads(rc_no_to.stdout.strip())
+except Exception:
+    no_to_json = {}
+if rc_no_to.returncode == 0 and no_to_json.get("decision") == "deny" and "timeout supervisor" in no_to_json.get("reason", "") and set(no_to_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity missing timeout supervisor fail-closed]: rc={rc_no_to.returncode} stdout={rc_no_to.stdout!r}")
+
+shim_dir = os.path.join(tmp_base, "broken_py_shim")
+os.makedirs(shim_dir, exist_ok=True)
+shim_py = os.path.join(shim_dir, "python3")
+with open(shim_py, "w", encoding="utf-8") as f:
+    f.write("#!/bin/sh\n/bin/cat >/dev/null\necho 'partial-garbage-from-shim'\nexit 1\n")
+os.chmod(shim_py, 0o755)
+# 1) Noisy stdin-draining broken shim with no fallback: stdout must be pure strict deny JSON
+rc_shim = subprocess.run([hook, "--harness", "antigravity"], input="{}", text=True, capture_output=True, env={"PATH": shim_dir, "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
+try:
+    shim_json = json.loads(rc_shim.stdout.strip())
+except Exception:
+    shim_json = {}
+if rc_shim.returncode == 0 and shim_json.get("decision") == "deny" and set(shim_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity noisy broken shim fail-closed]: rc={rc_shim.returncode} stdout={rc_shim.stdout!r} stderr={rc_shim.stderr!r}")
+
+# 2) Noisy stdin-draining broken shim followed by real fallback interpreter: fallback must receive full replayed stdin and emit pure strict deny JSON
+rc_shim_fb = subprocess.run([hook, "--harness", "antigravity"], input=json.dumps(mk_agy("tail -f /tmp/x", cwd=repo_b)), text=True, capture_output=True, env={"PATH": shim_dir})
+try:
+    shim_fb_json = json.loads(rc_shim_fb.stdout.strip())
+except Exception:
+    shim_fb_json = {}
+if rc_shim_fb.returncode == 0 and shim_fb_json.get("decision") == "deny" and "[hang-unbounded-watch]" in shim_fb_json.get("reason", "") and set(shim_fb_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity noisy shim fallback preserves stdin/stdout]: rc={rc_shim_fb.returncode} stdout={rc_shim_fb.stdout!r} stderr={rc_shim_fb.stderr!r}")
+
+# 3) Hard supervisor deadline on hanging interpreter: must emit pure strict deny JSON with exit 0
+hang_dir = os.path.join(tmp_base, "hang_py_shim")
+os.makedirs(hang_dir, exist_ok=True)
+hang_py = os.path.join(hang_dir, "python3")
+with open(hang_py, "w", encoding="utf-8") as f:
+    f.write("#!/bin/sh\ntrap '' TERM\n/bin/sleep 10\n")
+os.chmod(hang_py, 0o755)
+rc_hang = subprocess.run([hook, "--harness", "antigravity"], input="{}", text=True, capture_output=True, env={"PATH": f"{hang_dir}:{os.environ.get('PATH', '')}", "PRE_TOOL_GUARD_DEADLINE_SEC": "1", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
+try:
+    hang_json = json.loads(rc_hang.stdout.strip())
+except Exception:
+    hang_json = {}
+if rc_hang.returncode == 0 and hang_json.get("decision") == "deny" and "deadline" in hang_json.get("reason", "") and set(hang_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity hard deadline supervisor]: rc={rc_hang.returncode} stdout={rc_hang.stdout!r} stderr={rc_hang.stderr!r}")
+
+# 4) Cumulative monotonic deadline across stdin buffering (1.0s) + interpreter (1.5s) under 2s shared budget:
+#    Stage 1 finishes inside 2s, Stage 2 starts (writes marker) and would finish inside a fresh 2s budget,
+#    but ONE shared 2s supervisor kills it and emits strict deny JSON.
+cum_dir = os.path.join(tmp_base, "cum_shim")
+os.makedirs(cum_dir, exist_ok=True)
+cum_marker = os.path.join(tmp_base, "cum_stage2_started")
+cum_py = os.path.join(cum_dir, "python3")
+with open(cum_py, "w", encoding="utf-8") as f:
+    f.write(f"#!/bin/sh\n/usr/bin/touch '{cum_marker}'\n/bin/sleep 1.8\nexit 0\n")
+os.chmod(cum_py, 0o755)
+cum_proc = subprocess.Popen(
+    [hook, "--harness", "antigravity"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env={"PATH": f"{cum_dir}:{os.environ.get('PATH', '')}", "PRE_TOOL_GUARD_DEADLINE_SEC": "2", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"},
+)
+time.sleep(1.0)
+try:
+    cum_proc.stdin.write("{}")
+    cum_proc.stdin.close()
+except BrokenPipeError:
+    pass
+cum_proc.stdin = None
+try:
+    cum_out, cum_err = cum_proc.communicate(timeout=4)
+    cum_json = json.loads(cum_out.strip()) if cum_out.strip() else {}
+except Exception as exc:
+    cum_out, cum_err, cum_json = "", str(exc), {}
+if cum_proc.returncode == 0 and os.path.exists(cum_marker) and cum_json.get("decision") == "deny" and "deadline" in cum_json.get("reason", "") and set(cum_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity shared cumulative deadline]: rc={cum_proc.returncode} marker={os.path.exists(cum_marker)} stdout={cum_out!r} stderr={cum_err!r}")
+
+# 5) Leading-zero / zero / out-of-range PRE_TOOL_GUARD_DEADLINE_SEC ('08', '0', '99') must clamp to default 7s
+spy_dir = os.path.join(tmp_base, "spy_timeout")
+os.makedirs(spy_dir, exist_ok=True)
+spy_log = os.path.join(tmp_base, "spy_timeout.log")
+real_to = next(p for p in ("/opt/homebrew/bin/timeout", "/usr/local/bin/timeout", "/usr/bin/timeout") if os.path.exists(p))
+spy_to = os.path.join(spy_dir, "timeout")
+with open(spy_to, "w", encoding="utf-8") as f:
+    f.write(f"#!/bin/sh\necho \"$1 $2 $3\" > '{spy_log}'\nexec '{real_to}' \"$@\"\n")
+os.chmod(spy_to, 0o755)
+for bad_dl in ("08", "0", "99"):
+    if os.path.exists(spy_log):
+        os.unlink(spy_log)
+    rc_oct = subprocess.run([hook, "--harness", "antigravity"], input=json.dumps(mk_agy("tail -f /tmp/x", cwd=repo_b)), text=True, capture_output=True, env={"PATH": f"{spy_dir}:{os.environ.get('PATH', '')}", "PRE_TOOL_GUARD_DEADLINE_SEC": bad_dl})
+    try:
+        oct_json = json.loads(rc_oct.stdout.strip())
+    except Exception:
+        oct_json = {}
+    logged_args = open(spy_log, encoding="utf-8").read().strip() if os.path.exists(spy_log) else ""
+    if rc_oct.returncode == 0 and logged_args == "-s KILL 7" and oct_json.get("decision") == "deny" and "[hang-unbounded-watch]" in oct_json.get("reason", "") and set(oct_json.keys()) == {"decision", "reason"}:
+        passed += 1
+    else:
+        failed += 1
+        print(f"FAIL [antigravity invalid deadline {bad_dl!r}]: rc={rc_oct.returncode} logged={logged_args!r} stdout={rc_oct.stdout!r}")
+
+# 6) SIGTERM delivered to launcher mid-run must interrupt promptly (< 2s vs 5s deadline), emit strict deny JSON, AND kill worker process group
+worker_pid_file = os.path.join(tmp_base, "sig_worker.pid")
+sig_dir = os.path.join(tmp_base, "sig_hang_shim")
+os.makedirs(sig_dir, exist_ok=True)
+sig_py = os.path.join(sig_dir, "python3")
+with open(sig_py, "w", encoding="utf-8") as f:
+    f.write(f"#!/bin/sh\necho $$ > '{worker_pid_file}'\ntrap '' TERM\n/bin/sleep 10\n")
+os.chmod(sig_py, 0o755)
+t_sig0 = time.perf_counter()
+sig_proc = subprocess.Popen([hook, "--harness", "antigravity"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={"PATH": f"{sig_dir}:{os.environ.get('PATH', '')}", "PRE_TOOL_GUARD_DEADLINE_SEC": "5", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
+sig_proc.stdin.write(json.dumps(mk_agy("tail -f /tmp/x", cwd=repo_b)))
+sig_proc.stdin.close()
+sig_proc.stdin = None
+for _ in range(30):
+    if os.path.exists(worker_pid_file) and open(worker_pid_file).read().strip().isdigit():
+        break
+    time.sleep(0.05)
+sig_proc.terminate()
+try:
+    sig_out, sig_err = sig_proc.communicate(timeout=3)
+    sig_elapsed = time.perf_counter() - t_sig0
+    sig_json = json.loads(sig_out.strip()) if sig_out.strip() else {}
+except subprocess.TimeoutExpired:
+    sig_proc.kill()
+    sig_proc.communicate()
+    sig_out, sig_err, sig_elapsed, sig_json = "", "TimeoutExpired", 99.0, {}
+except Exception as exc:
+    sig_out, sig_err, sig_elapsed, sig_json = "", str(exc), 99.0, {}
+time.sleep(0.1)
+worker_dead = False
+if os.path.exists(worker_pid_file):
+    wpid = int(open(worker_pid_file).read().strip())
+    try:
+        os.kill(wpid, 0)
+        os.kill(wpid, 9)
+    except ProcessLookupError:
+        worker_dead = True
+if sig_proc.returncode == 0 and sig_elapsed < 2.0 and worker_dead and sig_json.get("decision") == "deny" and "interrupted" in sig_json.get("reason", "") and set(sig_json.keys()) == {"decision", "reason"}:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [antigravity prompt SIGTERM fail-closed]: rc={sig_proc.returncode} elapsed={sig_elapsed:.2f}s worker_dead={worker_dead} stdout={sig_out!r} stderr={sig_err!r}")
+
 rc_miss = subprocess.run([hook, "--harness", "gemini"], input="{}", text=True, capture_output=True, env={"PATH": "/nonexistent", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
 if rc_miss.returncode == 2 and "python3 not found" in rc_miss.stderr:
     passed += 1

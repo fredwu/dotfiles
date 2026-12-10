@@ -1,5 +1,113 @@
 #!/bin/sh
 """:"
+_is_agy=0
+_prev=""
+for _a in "$@"; do
+  case "$_a" in
+    --harness=[aA][nN][tT][iI][gG][rR][aA][vV][iI][tT][yY])
+      _is_agy=1
+      ;;
+    [aA][nN][tT][iI][gG][rR][aA][vV][iI][tT][yY])
+      if [ "$_prev" = "--harness" ]; then
+        _is_agy=1
+      fi
+      ;;
+  esac
+  _prev="$_a"
+done
+
+_agy_deny() {
+  printf '{"decision":"deny","reason":"%s"}\n' "$1"
+  exit 0
+}
+
+_td=""
+_to=""
+_cat=""
+_rm=""
+_child_pid=""
+_deadline=7
+case "${PRE_TOOL_GUARD_DEADLINE_SEC:-}" in
+  [1-7]) _deadline="$PRE_TOOL_GUARD_DEADLINE_SEC" ;;
+esac
+
+_agy_interrupt() {
+  if [ -n "$_child_pid" ]; then
+    kill -TERM "$_child_pid" 2>/dev/null || true
+    kill -KILL -- "-$_child_pid" 2>/dev/null || true
+  fi
+  _agy_deny "pre-tool-guard: interrupted; blocking command fail-closed."
+}
+
+if [ "$_is_agy" -eq 1 ]; then
+  trap '_agy_interrupt' HUP INT TERM
+  _mktemp=""
+  for _c in mktemp /usr/bin/mktemp /bin/mktemp; do
+    if command -v "$_c" >/dev/null 2>&1; then _mktemp="$_c"; break; fi
+    if [ -x "$_c" ]; then _mktemp="$_c"; break; fi
+  done
+  for _c in cat /bin/cat /usr/bin/cat; do
+    if command -v "$_c" >/dev/null 2>&1; then _cat="$_c"; break; fi
+    if [ -x "$_c" ]; then _cat="$_c"; break; fi
+  done
+  for _c in rm /bin/rm /usr/bin/rm; do
+    if command -v "$_c" >/dev/null 2>&1; then _rm="$_c"; break; fi
+    if [ -x "$_c" ]; then _rm="$_c"; break; fi
+  done
+  if [ -z "${PRE_TOOL_GUARD_NO_TIMEOUT_SUPERVISOR:-}" ]; then
+    for _c in timeout /opt/homebrew/bin/timeout /usr/local/bin/timeout /usr/bin/timeout gtimeout /opt/homebrew/bin/gtimeout; do
+      if command -v "$_c" >/dev/null 2>&1; then _to="$_c"; break; fi
+      if [ -x "$_c" ]; then _to="$_c"; break; fi
+    done
+  fi
+  if [ -z "$_mktemp" ] || [ -z "$_cat" ] || [ -z "$_rm" ]; then
+    _agy_deny "pre-tool-guard: required shell utilities unavailable; blocking command fail-closed."
+  fi
+  if [ -z "$_to" ]; then
+    _agy_deny "pre-tool-guard: timeout supervisor unavailable; blocking command fail-closed."
+  fi
+  _td=$("$_mktemp" -d "${TMPDIR:-/tmp}/pre-tool-guard.XXXXXX" 2>/dev/null) || _agy_deny "pre-tool-guard: could not allocate scratch buffer; blocking command fail-closed."
+  trap '[ -n "$_td" ] && "$_rm" -rf "$_td"' EXIT
+
+  # Supervise stdin buffering and all Python attempts under ONE monotonic hard-kill timeout
+  # in a backgrounded job (duplicating stdin via fd 3 so POSIX `&` does not replace stdin with
+  # /dev/null) so `wait` remains immediately interruptible by HUP/INT/TERM.
+  command exec 3<&0 2>/dev/null || _agy_deny "pre-tool-guard: failed reading hook input; blocking command fail-closed."
+  PRE_TOOL_GUARD_TD="$_td" PRE_TOOL_GUARD_CAT="$_cat" "$_to" -s KILL "$_deadline" /bin/sh -c '
+    _script="$1"
+    shift
+    ("$PRE_TOOL_GUARD_CAT" >"$PRE_TOOL_GUARD_TD/in") 2>/dev/null || exit 3
+    if command -v python3 >/dev/null 2>&1; then
+      (python3 "$_script" "$@" <"$PRE_TOOL_GUARD_TD/in" >"$PRE_TOOL_GUARD_TD/out") 2>/dev/null && exit 0
+    fi
+    if [ -z "${PRE_TOOL_GUARD_NO_PYTHON_FALLBACK:-}" ]; then
+      for _py in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+        if [ -x "$_py" ]; then
+          ("$_py" "$_script" "$@" <"$PRE_TOOL_GUARD_TD/in" >"$PRE_TOOL_GUARD_TD/out") 2>/dev/null && exit 0
+        fi
+      done
+    fi
+    exit 4
+  ' _ "$0" "$@" <&3 >/dev/null 2>&1 &
+  _child_pid=$!
+  exec 3<&-
+  wait "$_child_pid"
+  _rc=$?
+  _child_pid=""
+  if [ "$_rc" -eq 0 ]; then
+    trap '' HUP INT TERM
+    "$_cat" "$_td/out" || _agy_deny "pre-tool-guard: failed to emit hook output; blocking command fail-closed."
+    exit 0
+  fi
+  if [ "$_rc" -eq 124 ] || [ "$_rc" -eq 137 ]; then
+    _agy_deny "pre-tool-guard: inspection exceeded hard deadline; blocking command fail-closed."
+  fi
+  if [ "$_rc" -eq 3 ]; then
+    _agy_deny "pre-tool-guard: failed reading hook input; blocking command fail-closed."
+  fi
+  _agy_deny "pre-tool-guard: python3 unavailable or failed to start; blocking command fail-closed."
+fi
+
 if command -v python3 >/dev/null 2>&1; then
   exec python3 "$0" "$@"
 fi
@@ -17,11 +125,14 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 
 ACTIVE_HARNESS = None
-VALID_HARNESSES = {"claude", "codex", "gemini"}
+VALID_HARNESSES = {"claude", "codex", "gemini", "antigravity"}
+MAX_COMMAND_CHARS = 65536
+GUARD_ALARM_SECONDS = 6
 DURATION_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)[smhd]?$")
 NON_INTERACTIVE_EDITORS = {"false", "true", ":", "/usr/bin/false", "/bin/false", "/usr/bin/true", "/bin/true"}
 INTERACTIVE_MODES = {"default", "acceptEdits", "plan", "auto"}
@@ -50,6 +161,15 @@ ALLOWED_WRAPPER_KEYS = {"wrapper", "commands"}
 
 def emit(decision, reason, harness=None):
     eff = harness or ACTIVE_HARNESS or "claude"
+    if eff == "antigravity":
+        # Antigravity parses hook stdout with strict protojson; user/workspace PreToolUse
+        # hooks fail open on non-zero exit or unknown keys, so emit exact {decision, reason} + exit 0.
+        out = {
+            "decision": "deny",
+            "reason": reason,
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.exit(0)
     if eff == "gemini":
         out = {
             "decision": "deny",
@@ -73,6 +193,9 @@ def emit(decision, reason, harness=None):
 
 def emit_allow(harness=None):
     eff = harness or ACTIVE_HARNESS or "claude"
+    # Antigravity interprets {"decision":"allow"} as auto-approval bypassing user permission
+    # prompts; exit 0 with empty stdout (matching Claude, Codex, and Orca's PreToolUse hook)
+    # to defer neutrally to the host's normal approval flow.
     if eff == "gemini":
         sys.stdout.write('{"decision": "allow"}\n')
     sys.exit(0)
@@ -1139,6 +1262,8 @@ def resolve_tmux_pane_cwd(target, server_opts):
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
+    except TimeoutError:
+        raise
     except Exception:
         pass
     return None
@@ -3015,7 +3140,20 @@ def can_prompt_interactively(payload, harness="claude"):
     return False
 
 
+def _argv_wants_antigravity(argv):
+    prev = ""
+    for arg in argv:
+        low = arg.strip().lower()
+        if low == "--harness=antigravity":
+            return True
+        if prev == "--harness" and low == "antigravity":
+            return True
+        prev = arg
+    return False
+
+
 def parse_cli_harness(argv):
+    wants_agy = _argv_wants_antigravity(argv)
     harness = None
     i = 0
     while i < len(argv):
@@ -3028,12 +3166,33 @@ def parse_cli_harness(argv):
             harness = arg.split("=", 1)[1].strip().lower()
             i += 1
             continue
-        sys.stderr.write(f"pre-tool-guard: unrecognized CLI argument `{arg}`; refusing fail-closed.\n")
+        msg = f"pre-tool-guard: unrecognized CLI argument `{arg}`; refusing fail-closed."
+        if wants_agy:
+            emit("deny", msg, harness="antigravity")
+        sys.stderr.write(msg + "\n")
         sys.exit(2)
     if harness is not None and harness not in VALID_HARNESSES:
-        sys.stderr.write(f"pre-tool-guard: unsupported harness `{harness}`; refusing fail-closed.\n")
+        msg = f"pre-tool-guard: unsupported harness `{harness}`; refusing fail-closed."
+        if wants_agy:
+            emit("deny", msg, harness="antigravity")
+        sys.stderr.write(msg + "\n")
         sys.exit(2)
     return harness
+
+
+def _on_guard_alarm(_signum, _frame):
+    raise TimeoutError(f"pre-tool-guard inspection exceeded {GUARD_ALARM_SECONDS}s deadline")
+
+
+def _arm_antigravity_alarm():
+    if hasattr(signal, "SIGALRM"):
+        alarm_sec = GUARD_ALARM_SECONDS
+        env_dl = os.environ.get("PRE_TOOL_GUARD_DEADLINE_SEC", "")
+        if env_dl in ("1", "2", "3", "4", "5", "6", "7"):
+            dl_i = int(env_dl)
+            alarm_sec = min(alarm_sec, max(1, dl_i - 1)) if dl_i > 1 else 1
+        signal.signal(signal.SIGALRM, _on_guard_alarm)
+        signal.alarm(alarm_sec)
 
 
 def main():
@@ -3041,6 +3200,9 @@ def main():
     cli_harness = parse_cli_harness(sys.argv[1:])
     if cli_harness:
         ACTIVE_HARNESS = cli_harness
+
+    if ACTIVE_HARNESS == "antigravity":
+        _arm_antigravity_alarm()
 
     raw = sys.stdin.read()
     if not raw.strip():
@@ -3056,44 +3218,127 @@ def main():
         emit("deny", "pre-tool-guard expected a JSON object hook payload.")
 
     if ACTIVE_HARNESS is None:
-        if payload.get("hook_event_name") == "BeforeTool" or payload.get("tool_name") == "run_shell_command":
+        if "toolCall" in payload or "hookEventName" in payload:
+            ACTIVE_HARNESS = "antigravity"
+            _arm_antigravity_alarm()
+        elif payload.get("hook_event_name") == "BeforeTool" or payload.get("tool_name") == "run_shell_command":
             ACTIVE_HARNESS = "gemini"
         else:
             ACTIVE_HARNESS = "claude"
 
-    tool_input = payload.get("tool_input")
-    if tool_input is None:
-        if cli_harness:
-            emit("deny", "pre-tool-guard expected 'tool_input' in shell hook payload; refusing fail-closed.")
-        emit_allow()
-    if not isinstance(tool_input, dict):
-        emit("deny", "pre-tool-guard expected 'tool_input' to be a JSON object.")
+    if ACTIVE_HARNESS == "antigravity":
+        event_name = payload.get("hookEventName")
+        if event_name is not None and not isinstance(event_name, str):
+            emit("deny", "pre-tool-guard expected string 'hookEventName' in Antigravity hook payload.")
 
-    cmd = tool_input.get("command")
-    if not isinstance(cmd, str):
-        if cli_harness or cmd is not None:
-            emit("deny", "pre-tool-guard expected string 'tool_input.command'; refusing fail-closed.")
-        emit_allow()
-    if not cmd.strip():
-        if cli_harness:
-            emit("deny", "pre-tool-guard received blank 'tool_input.command'; refusing fail-closed.")
-        emit_allow()
+        tool_call = payload.get("toolCall")
+        if tool_call is None:
+            if cli_harness or not event_name or event_name == "PreToolUse":
+                emit("deny", "pre-tool-guard expected 'toolCall' in Antigravity PreToolUse payload; refusing fail-closed.")
+            emit_allow()
+        if not isinstance(tool_call, dict):
+            emit("deny", "pre-tool-guard expected 'toolCall' to be a JSON object.")
 
-    cwd = payload.get("cwd") or os.getcwd()
-    if not isinstance(cwd, str) or not cwd.strip():
-        emit("deny", "pre-tool-guard received invalid 'cwd' in hook payload.")
+        tool_name = tool_call.get("name")
+        if tool_name is not None and not isinstance(tool_name, str):
+            emit("deny", "pre-tool-guard expected string 'toolCall.name'; refusing fail-closed.")
 
-    if ACTIVE_HARNESS == "gemini" or payload.get("hook_event_name") == "BeforeTool":
-        dir_override = tool_input.get("dir_path") if "dir_path" in tool_input else tool_input.get("directory")
+        tool_args = tool_call.get("args")
+        has_cmdline = isinstance(tool_args, dict) and "CommandLine" in tool_args
+        if isinstance(tool_name, str) and tool_name and tool_name != "run_command" and not has_cmdline:
+            emit_allow()
+
+        if tool_args is None:
+            emit("deny", "pre-tool-guard expected 'toolCall.args' in Antigravity run_command payload; refusing fail-closed.")
+        if not isinstance(tool_args, dict):
+            emit("deny", "pre-tool-guard expected 'toolCall.args' to be a JSON object.")
+
+        cmd = tool_args.get("CommandLine")
+        if not isinstance(cmd, str):
+            emit("deny", "pre-tool-guard expected string 'toolCall.args.CommandLine'; refusing fail-closed.")
+        if not cmd.strip():
+            emit("deny", "pre-tool-guard received blank 'toolCall.args.CommandLine'; refusing fail-closed.")
+
+        # Antigravity runs hooks with process cwd set to the directory containing hooks.json
+        # (~/.gemini/config), so require a literal absolute payload directory (no `~`, `$`, or URIs)
+        # and never fall back to os.getcwd().
+        def _valid_abs_dir(val):
+            if not isinstance(val, str) or not val.strip():
+                return None
+            if "$" in val or "`" in val or "://" in val or not os.path.isabs(val):
+                return None
+            return os.path.abspath(val)
+
+        base_cwd = None
+        if "cwd" in payload and payload["cwd"] is not None:
+            base_cwd = _valid_abs_dir(payload["cwd"])
+            if base_cwd is None:
+                emit("deny", "pre-tool-guard requires a literal absolute 'cwd' in Antigravity hook payload; refusing fail-closed.")
+        else:
+            ws = payload.get("workspacePaths")
+            if isinstance(ws, list) and ws:
+                base_cwd = _valid_abs_dir(ws[0])
+
+        dir_override = tool_args.get("Cwd") if "Cwd" in tool_args else tool_args.get("cwd")
         if dir_override is not None:
             if not isinstance(dir_override, str) or not dir_override.strip():
-                emit("deny", "pre-tool-guard received invalid execution directory override in hook payload.")
-            resolved_dir = resolve_dir_arg(cwd, dir_override)
-            if not resolved_dir:
+                emit("deny", "pre-tool-guard received invalid execution directory override in Antigravity hook payload.")
+            if "$" in dir_override or "`" in dir_override or "://" in dir_override or dir_override.startswith("~"):
                 emit("deny", f"Cannot resolve execution directory `{dir_override}`; refusing fail-closed.")
-            cwd = resolved_dir
+            abs_override = _valid_abs_dir(dir_override)
+            if abs_override is not None:
+                cwd = abs_override
+            elif base_cwd is not None:
+                resolved_dir = resolve_dir_arg(base_cwd, dir_override)
+                if not resolved_dir:
+                    emit("deny", f"Cannot resolve execution directory `{dir_override}`; refusing fail-closed.")
+                cwd = resolved_dir
+            else:
+                emit("deny", "pre-tool-guard received relative execution directory without an absolute payload 'cwd' or 'workspacePaths'; refusing fail-closed.")
+        elif base_cwd is not None:
+            cwd = base_cwd
+        else:
+            emit("deny", "pre-tool-guard received no usable absolute execution directory ('cwd' or 'workspacePaths') in Antigravity payload; refusing fail-closed.")
 
-    is_foreground = not bool(tool_input.get("run_in_background") or tool_input.get("is_background"))
+        is_foreground = tool_args.get("IsDaemon") is not True
+    else:
+        tool_input = payload.get("tool_input")
+        if tool_input is None:
+            if cli_harness:
+                emit("deny", "pre-tool-guard expected 'tool_input' in shell hook payload; refusing fail-closed.")
+            emit_allow()
+        if not isinstance(tool_input, dict):
+            emit("deny", "pre-tool-guard expected 'tool_input' to be a JSON object.")
+
+        cmd = tool_input.get("command")
+        if not isinstance(cmd, str):
+            if cli_harness or cmd is not None:
+                emit("deny", "pre-tool-guard expected string 'tool_input.command'; refusing fail-closed.")
+            emit_allow()
+        if not cmd.strip():
+            if cli_harness:
+                emit("deny", "pre-tool-guard received blank 'tool_input.command'; refusing fail-closed.")
+            emit_allow()
+
+        cwd = payload.get("cwd") or os.getcwd()
+        if not isinstance(cwd, str) or not cwd.strip():
+            emit("deny", "pre-tool-guard received invalid 'cwd' in hook payload.")
+
+        if ACTIVE_HARNESS == "gemini" or payload.get("hook_event_name") == "BeforeTool":
+            dir_override = tool_input.get("dir_path") if "dir_path" in tool_input else tool_input.get("directory")
+            if dir_override is not None:
+                if not isinstance(dir_override, str) or not dir_override.strip():
+                    emit("deny", "pre-tool-guard received invalid execution directory override in hook payload.")
+                resolved_dir = resolve_dir_arg(cwd, dir_override)
+                if not resolved_dir:
+                    emit("deny", f"Cannot resolve execution directory `{dir_override}`; refusing fail-closed.")
+                cwd = resolved_dir
+
+        is_foreground = not (tool_input.get("run_in_background") is True or tool_input.get("is_background") is True)
+
+    # Antigravity user hooks fail open on timeout (10s), so bound CommandLine size on Antigravity.
+    if ACTIVE_HARNESS == "antigravity" and len(cmd) > MAX_COMMAND_CHARS:
+        emit("deny", f"Command exceeds pre-tool-guard inspection size limit ({MAX_COMMAND_CHARS} chars); refusing fail-closed.")
 
     policy_cache = {}
     res = check_command(cmd, cwd, policy_cache, is_foreground=is_foreground, harness=ACTIVE_HARNESS)
