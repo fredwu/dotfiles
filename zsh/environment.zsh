@@ -2,7 +2,9 @@ HISTFILE=~/.zsh_history
 HISTSIZE=1000000
 SAVEHIST=HISTSIZE
 
-export GPG_TTY=$(tty)
+if [[ -t 0 ]] && ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
+  export GPG_TTY=$(tty)
+fi
 
 export EDITOR=nvim
 export VISUAL=nvim
@@ -21,7 +23,12 @@ export USE_GKE_GCLOUD_AUTH_PLUGIN=True
 
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 
-export PATH="./bin:/opt/venv/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/opt/postgresql@16/bin:/opt/homebrew/opt/postgresql@15/bin:/opt/homebrew/opt/python/libexec/bin:/opt/homebrew/opt/openjdk/bin:$HOME/.local/bin:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:/usr/local/sbin:/usr/local/bin:$PATH"
+if ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
+  export PATH="./bin:/opt/venv/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/opt/postgresql@16/bin:/opt/homebrew/opt/postgresql@15/bin:/opt/homebrew/opt/python/libexec/bin:/opt/homebrew/opt/openjdk/bin:$HOME/.local/bin:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:/usr/local/sbin:/usr/local/bin:$PATH"
+else
+  # Preserve inherited toolchain precedence (e.g. mise ahead of /usr/local/bin) while keeping keg-only/tool dirs reachable.
+  export PATH="./bin:/opt/venv/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/opt/postgresql@16/bin:/opt/homebrew/opt/postgresql@15/bin:/opt/homebrew/opt/python/libexec/bin:/opt/homebrew/opt/openjdk/bin:$HOME/.local/bin:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$PATH"
+fi
 
 # Android SDK
 export ANDROID_HOME="$HOME/Library/Android/sdk"
@@ -34,7 +41,9 @@ export PATH="$PATH:$HOME/.docker/bin"
 # >>> grok installer >>>
 export PATH="$HOME/.grok/bin:$PATH"
 fpath=(~/.grok/completions/zsh $fpath)
-autoload -Uz compinit && compinit -C
+if ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
+  autoload -Uz compinit && compinit -C
+fi
 # <<< grok installer <<<
 
 # Added by Antigravity
@@ -52,3 +61,10 @@ export PATH="$HOME/.mtplx/bin:$PATH"
 if [[ -f "$HOME/.local/bin/env" ]]; then
   . "$HOME/.local/bin/env"
 fi
+
+_dotfiles_env_root="${${(%):-%N}:A:h:h}"
+[[ -f "$_dotfiles_env_root/zsh/agent-env.zsh" ]] || _dotfiles_env_root="$HOME/.dotfiles"
+if [[ -f "$_dotfiles_env_root/zsh/agent-env.zsh" ]]; then
+  source "$_dotfiles_env_root/zsh/agent-env.zsh"
+fi
+unset _dotfiles_env_root

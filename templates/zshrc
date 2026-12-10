@@ -50,5 +50,7 @@ export PATH="/Users/fredwu/.local/bin:$PATH"
 # >>> grok installer >>>
 export PATH="$HOME/.grok/bin:$PATH"
 fpath=(~/.grok/completions/zsh $fpath)
-autoload -Uz compinit && compinit -C
+if ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
+  autoload -Uz compinit && compinit -C
+fi
 # <<< grok installer <<<

@@ -109,12 +109,12 @@ archive_path() {
     *) relative=$(basename -- "$source") ;;
   esac
   destination="$backup_root/$relative"
-  mkdir -p "$(dirname -- "$destination")"
+  mkdir -p "$(dirname -- "$destination")" || return 1
   while [[ -e "$destination" || -L "$destination" ]]; do
     destination="${destination}.1"
   done
 
-  mv "$source" "$destination"
+  mv "$source" "$destination" || return 1
   # Used by cleanup functions after the original path has been moved.
   # shellcheck disable=SC2034
   LAST_ARCHIVED_PATH=$destination
@@ -132,11 +132,11 @@ ensure_symlink() {
   fi
 
   if [[ -e "$target" || -L "$target" ]]; then
-    archive_path "$target"
+    archive_path "$target" || return 1
   fi
 
-  mkdir -p "$(dirname -- "$target")"
-  ln -s "$source" "$target"
+  mkdir -p "$(dirname -- "$target")" || return 1
+  ln -s "$source" "$target" || return 1
   log "Linked $target -> $source"
 }
 
@@ -144,11 +144,11 @@ ensure_private_directory() {
   local path=$1
 
   if [[ -L "$path" && ! -e "$path" ]] || [[ -e "$path" && ! -d "$path" ]]; then
-    archive_path "$path"
+    archive_path "$path" || return 1
   fi
 
-  mkdir -p "$path"
-  chmod 700 "$path"
+  mkdir -p "$path" || return 1
+  chmod 700 "$path" || return 1
 }
 
 is_expected_git_repository() {

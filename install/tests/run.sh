@@ -126,7 +126,7 @@ test_homebrew_formulae_are_shared() {
     "Linux should install the shared formulae without casks"
   assert_eq "install ${HOMEBREW_FORMULAE[*]}"$'\n'"install --cask ${HOMEBREW_CASKS[*]}" \
     "$(cat "$marker.macos")" "macOS should install the shared formulae and casks"
-  for formula in skillshare mise tree-sitter-cli neovim node; do
+  for formula in coreutils skillshare mise tree-sitter-cli neovim node; do
     [[ " ${HOMEBREW_FORMULAE[*]} " == *" $formula "* ]] || \
       fail "Homebrew formulae should include $formula"
   done
@@ -399,6 +399,7 @@ test_repository_path_with_spaces() {
   printf 'repository skill\n' > "$DOTFILES_ROOT/ai/skillshare/skills/example/SKILL.md"
   printf 'instructions\n' > "$DOTFILES_ROOT/ai/shared/AGENTS.md"
   printf 'cua prefs\n' > "$DOTFILES_ROOT/ai/shared/cua-driver-prefs.md"
+  cp "$source_root/ai/shared/agent-env-common.sh" "$source_root/ai/shared/agent-env-editors.sh" "$DOTFILES_ROOT/ai/shared/"
   printf '#!/usr/bin/env python3\n' > "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh"
   cp -R "$source_root/templates" "$DOTFILES_ROOT/"
   cp "$source_root/zsh/custom.example" "$DOTFILES_ROOT/zsh/custom.example"
@@ -674,6 +675,564 @@ test_login_shell_reconciliation() {
   finish_test "login-shell change is idempotent and stubbed"
 }
 
+test_agent_zsh_env_and_startup_safety() {
+  local DOTFILES_ROOT=$TEST_ROOT
+  local XDG_CONFIG_HOME="$HOME/xdg"
+  local stub_brew="$HOME/stub-brew/bin"
+  local stub_mise="$HOME/stub-mise/bin"
+  local stub_ssh="$HOME/stub-ssh/bin"
+  local insecure_comp="$HOME/insecure-completions"
+  export DOTFILES_ROOT XDG_CONFIG_HOME
+
+  install_dotfiles >/dev/null
+  mkdir -p "$stub_brew" "$stub_mise" "$stub_ssh" "$insecure_comp"
+  printf '#!/bin/sh\necho stub-timeout\n' > "$stub_brew/timeout"
+  chmod +x "$stub_brew/timeout"
+  printf '#!/bin/sh\necho ssh-agent-invoked >> "%s/ssh-agent.log"\n' "$HOME" > "$stub_ssh/ssh-agent"
+  chmod +x "$stub_ssh/ssh-agent"
+  chmod 777 "$insecure_comp"
+
+  python3 - "$HOME" "$TEST_ROOT" "$stub_brew" "$stub_mise" "$stub_ssh" "$insecure_comp" <<'PY'
+import json, os, pty, select, shlex, subprocess, sys, time
+
+home, root, stub_brew, stub_mise, stub_ssh, insecure_comp = sys.argv[1:7]
+
+BASE_CLEAN = {
+    "HOME": home,
+    "ZDOTDIR": home,
+    "USER": os.environ.get("USER", "tester"),
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    "TERM": "xterm-256color",
+    "DOTFILES_HOMEBREW_BIN_DIRS": stub_brew,
+}
+
+DUMP_CMD = (
+    'python3 -c \'import json, os; '
+    'keys = ["EDITOR","VISUAL","PAGER","GIT_PAGER","MANPAGER","GH_PAGER","AWS_PAGER","PSQL_PAGER",'
+    '"GIT_TERMINAL_PROMPT","GIT_MERGE_AUTOEDIT","GH_PROMPT_DISABLED","SSH_ASKPASS_REQUIRE",'
+    '"GIT_EDITOR","HOMEBREW_NO_AUTO_UPDATE","HOMEBREW_NO_ENV_HINTS","GIT_SSH_COMMAND",'
+    '"DOTFILES_AGENT_SET_GIT_SSH_COMMAND","PATH"]; '
+    'print("__ENV_JSON__" + json.dumps({k: os.environ.get(k) for k in keys}))\''
+)
+
+def run_zsh(args, extra_env=None, use_pty=False, cmd=DUMP_CMD):
+    env = dict(BASE_CLEAN)
+    if extra_env:
+        env.update(extra_env)
+    argv = ["zsh", *args, "-c", cmd]
+    if not use_pty:
+        p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=15)
+        out = p.stdout + "\n" + p.stderr
+    else:
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        chunks = []
+        deadline = time.monotonic() + 15.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                os.close(master)
+                raise AssertionError(f"PTY zsh timed out: {argv}")
+            r, _, _ = select.select([master], [], [], min(0.2, remaining))
+            if r:
+                try:
+                    data = os.read(master, 4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                except OSError:
+                    break
+            elif proc.poll() is not None:
+                break
+        os.close(master)
+        proc.wait(timeout=5)
+        out = b"".join(chunks).decode("utf-8", errors="replace")
+    for line in out.splitlines():
+        if "__ENV_JSON__" in line:
+            return json.loads(line.split("__ENV_JSON__", 1)[1])
+    raise AssertionError(f"No env JSON found in output for {argv}:\n{out}")
+
+# 1. Human login, marker-free TERM=dumb, human T3 terminal, and plain Orca user shell keep interactive defaults
+for label, extra in [
+    ("human-login", {}),
+    ("human-dumb", {"TERM": "dumb"}),
+    ("human-t3-terminal", {"T3CODE_THREAD_ID": "th-human-1"}),
+    ("orca-user-tab", {"ORCA_TERMINAL_HANDLE": "1", "ORCA_PANE_KEY": "pane-1"}),
+]:
+    d = run_zsh(["-l"], extra)
+    assert d["EDITOR"] == "nvim", (label, d)
+    assert d["VISUAL"] == "nvim", (label, d)
+    assert d["PAGER"] == "less", (label, d)
+    assert d["GIT_EDITOR"] is None, (label, d)
+    assert d["GIT_TERMINAL_PROMPT"] is None, (label, d)
+
+# 2. Positive agent markers enforce full canonical set across SHLVL=1, SHLVL=2, login, and cold-cache PTY interactive
+expected_agent = {
+    "PAGER": "cat",
+    "GIT_PAGER": "cat",
+    "MANPAGER": "cat",
+    "GH_PAGER": "cat",
+    "AWS_PAGER": "",
+    "PSQL_PAGER": "",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_MERGE_AUTOEDIT": "no",
+    "GH_PROMPT_DISABLED": "1",
+    "SSH_ASKPASS_REQUIRE": "never",
+    "GIT_EDITOR": "false",
+    "EDITOR": "false",
+    "VISUAL": "false",
+    "HOMEBREW_NO_AUTO_UPDATE": "1",
+    "HOMEBREW_NO_ENV_HINTS": "1",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+}
+for marker in [
+    {"ANTIGRAVITY_AGENT": "1"},
+    {"CLAUDECODE": "1"},
+    {"CODEX_THREAD_ID": "t-1"},
+    {"ORCA_AGENT_SESSION_ID": "s-1"},
+    {"PASEO_AGENT_ID": "p-1"},
+]:
+    d1 = run_zsh([], {**marker, "SHLVL": "0"})
+    for k, v in expected_agent.items():
+        assert d1[k] == v, (marker, k, d1[k], v)
+    assert stub_brew in d1["PATH"].split(":"), (marker, d1["PATH"])
+
+# SHLVL=2 nested non-login with stripped PATH still appends Homebrew bin dir (and finds stub timeout)
+d_nested = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "2"})
+assert stub_brew in d_nested["PATH"].split(":"), d_nested["PATH"]
+assert d_nested["EDITOR"] == "false" and d_nested["PSQL_PAGER"] == ""
+
+# SHLVL=2 with pre-populated PATH preserves mise ahead of Homebrew (no prepend/reordering)
+pre_path = f"{stub_mise}:{stub_brew}:/usr/bin:/bin"
+d_order = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "2", "PATH": pre_path})
+parts = d_order["PATH"].split(":")
+assert parts.index(stub_mise) < parts.index(stub_brew), parts
+
+# Intel /usr/local/bin Homebrew lookup in nested stripped-PATH check
+if os.path.isdir("/usr/local/bin"):
+    d_intel = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "2", "DOTFILES_HOMEBREW_BIN_DIRS": ""})
+    assert "/usr/local/bin" in d_intel["PATH"].split(":"), d_intel["PATH"]
+
+# Cold-cache interactive PTY with insecure completion path skips ssh-agent, compinit prompts, and preserves mise PATH order
+d_pty = run_zsh(
+    ["-i"],
+    {
+        "ANTIGRAVITY_AGENT": "1",
+        "SHLVL": "1",
+        "PATH": f"{stub_mise}:{stub_ssh}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "FPATH": insecure_comp,
+    },
+    use_pty=True,
+)
+assert d_pty["EDITOR"] == "false" and d_pty["PAGER"] == "cat" and d_pty["GIT_EDITOR"] == "false", d_pty
+pty_parts = d_pty["PATH"].split(":")
+assert pty_parts.index(stub_mise) < pty_parts.index(stub_brew), pty_parts
+assert "/opt/homebrew/opt/python/libexec/bin" in pty_parts, pty_parts
+if "/usr/local/bin" in pty_parts:
+    assert pty_parts.index(stub_mise) < pty_parts.index("/usr/local/bin"), pty_parts
+assert not os.path.exists(os.path.join(home, "ssh-agent.log")), "ssh-agent should not run in agent shells"
+
+# Preset GIT_SSH_COMMAND (including explicitly empty "") survives agent startup and opt-out
+d_preset = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "GIT_SSH_COMMAND": "ssh -i /custom/key"})
+assert d_preset["GIT_SSH_COMMAND"] == "ssh -i /custom/key", d_preset
+assert d_preset["DOTFILES_AGENT_SET_GIT_SSH_COMMAND"] is None, d_preset
+d_empty_ssh = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "GIT_SSH_COMMAND": ""})
+assert d_empty_ssh["GIT_SSH_COMMAND"] == "", d_empty_ssh
+assert d_empty_ssh["DOTFILES_AGENT_SET_GIT_SSH_COMMAND"] is None, d_empty_ssh
+
+# 3. Opt-out in direct and nested SHLVL=2 restores interactive defaults, clearing agent-set GIT_SSH_COMMAND
+#    while preserving both pre-existing and post-startup user-replaced GIT_SSH_COMMAND.
+d_opt_direct = run_zsh(
+    [],
+    {
+        "ANTIGRAVITY_AGENT": "1",
+        "DOTFILES_KEEP_INTERACTIVE_ENV": "1",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+        "DOTFILES_AGENT_SET_GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+        "GIT_EDITOR": "false",
+        "PAGER": "cat",
+    },
+)
+assert d_opt_direct["EDITOR"] == "nvim" and d_opt_direct["PAGER"] == "less", d_opt_direct
+assert d_opt_direct["GIT_EDITOR"] is None and d_opt_direct["GIT_SSH_COMMAND"] is None, d_opt_direct
+
+# Nested SHLVL=2 opt-out after user replaced GIT_SSH_COMMAND keeps user replacement
+nested_opt_cmd = (
+    'export GIT_SSH_COMMAND="ssh -i /user-replaced"; '
+    'DOTFILES_KEEP_INTERACTIVE_ENV=1 zsh -c ' + shlex.quote(DUMP_CMD)
+)
+d_opt_replaced = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "0"}, cmd=nested_opt_cmd)
+assert d_opt_replaced["EDITOR"] == "nvim" and d_opt_replaced["GIT_SSH_COMMAND"] == "ssh -i /user-replaced", d_opt_replaced
+
+# Nested SHLVL=2 opt-out without user replacement clears agent-set GIT_SSH_COMMAND
+nested_opt_clear_cmd = 'DOTFILES_KEEP_INTERACTIVE_ENV=1 zsh -c ' + shlex.quote(DUMP_CMD)
+d_opt_cleared = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "0"}, cmd=nested_opt_clear_cmd)
+assert d_opt_cleared["EDITOR"] == "nvim" and d_opt_cleared["GIT_SSH_COMMAND"] is None, d_opt_cleared
+PY
+  finish_test "agent Zsh env, PATH, startup safety, and opt-out boundaries"
+}
+
+test_timeout_kill_grace_terminates_descendants() {
+  local timeout_bin=""
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_bin="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    timeout_bin="gtimeout"
+  else
+    fail "timeout or gtimeout must be available to verify kill-grace termination"
+  fi
+
+  python3 - "$timeout_bin" <<'PY'
+import subprocess, sys, time
+
+tbin = sys.argv[1]
+
+# 1. Silent hang
+t0 = time.monotonic()
+r1 = subprocess.run([tbin, "-k", "1", "1", "sh", "-c", "sleep 30"], capture_output=True, text=True, timeout=10)
+assert r1.returncode != 0 and (time.monotonic() - t0) < 6, (r1.returncode, time.monotonic() - t0)
+
+# 2. Periodic-output SIGTERM-ignoring process
+t0 = time.monotonic()
+r2 = subprocess.run(
+    [tbin, "-k", "1", "1", "sh", "-c", 'trap "" TERM; while :; do echo tick; sleep 0.2; done'],
+    capture_output=True,
+    text=True,
+    timeout=10,
+)
+assert r2.returncode != 0 and "tick" in r2.stdout and (time.monotonic() - t0) < 6, (r2.returncode, time.monotonic() - t0)
+
+# 3. Wrapper shell exits on TERM while SIGTERM-ignoring descendant retains stdout:
+#    GNU `timeout -k` exits once the direct child dies on TERM, so `-s KILL` is required
+#    to kill the entire process group atomically and close tool stdout.
+t0 = time.monotonic()
+r3 = subprocess.run(
+    [tbin, "-s", "KILL", "1", "sh", "-c", 'sh -c \'trap "" TERM; echo child; sleep 30\' & wait'],
+    capture_output=True,
+    text=True,
+    timeout=10,
+)
+assert r3.returncode != 0 and "child" in r3.stdout and (time.monotonic() - t0) < 6, (r3.returncode, time.monotonic() - t0)
+PY
+  finish_test "timeout -k / -s KILL terminates silent, SIGTERM-ignoring, and descendant-stdio processes"
+}
+
+test_harness_env_reconciliation_and_links_only() {
+  local DOTFILES_ROOT=$TEST_ROOT
+  local XDG_CONFIG_HOME="$HOME/xdg"
+  export DOTFILES_ROOT XDG_CONFIG_HOME
+
+  # Seed pre-existing Claude settings (with custom timeout, conflicting managed env, & Orca hook),
+  # Codex config.toml (CRLF, multiline string containing fake table header, [features], [hooks.state], conflicting EDITOR) + hooks.json,
+  # and Gemini settings.json (with rtk-hook-gemini.sh and legacy 10ms timeout)
+  mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
+  cat > "$HOME/.claude/settings.json" <<'JSON'
+{
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "90000",
+    "GIT_EDITOR": "vim",
+    "GIT_TERMINAL_PROMPT": "1"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{"type": "command", "command": "echo orca", "timeout": 10}]
+      }
+    ]
+  }
+}
+JSON
+  cat > "$HOME/.codex/hooks.json" <<'JSON'
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [{"type": "command", "command": "echo orca-codex", "timeout": 10}]
+      },
+      {
+        "matcher": "Edit",
+        "hooks": [{"type": "command", "command": "my-wrapper pre-tool-guard.sh", "timeout": 10}]
+      }
+    ]
+  }
+}
+JSON
+  cat > "$HOME/.gemini/settings.json" <<JSON
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {"type": "command", "command": "/Users/tester/.gemini/hooks/rtk-hook-gemini.sh"},
+          {"type": "command", "command": "'$HOME/.gemini/hooks/pre-tool-guard.sh' --harness gemini", "timeout": 10}
+        ]
+      }
+    ]
+  }
+}
+JSON
+  python3 - "$HOME/.codex/config.toml" <<'PY'
+import sys
+content = (
+    "# Top comment preserved\r\n"
+    "[features]\r\n"
+    "hooks = true\r\n"
+    "\r\n"
+    "[notes]\r\n"
+    'doc = """\r\n'
+    "[shell_environment_policy.set]\r\n"
+    'fake = "value"\r\n'
+    '"""\r\n'
+    "\r\n"
+    "[hooks.state]\r\n"
+    '[hooks.state."/Users/tester/.codex/hooks.json:pre_tool_use:0:0"]\r\n'
+    'trusted_hash = "sha256:deadbeef"\r\n'
+    "\r\n"
+    "[shell_environment_policy.set]\r\n"
+    'NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S = "abc123"\r\n'
+    'MULTILINE_NOTE = """\r\n'
+    'PAGER = "inside-string"\r\n'
+    '"""" # " """ in a comment\r\n'
+    '"EDIT\\u004FR" = """\r\n'
+    "nvim\r\n"
+    '""" # keep comment\r\n'
+    'PAGER = "less" # keep pager comment\r\n'
+    "\r\n"
+    "[tui]\r\n"
+    "screen_reader_detection_done = true\r\n"
+)
+with open(sys.argv[1], "w", encoding="utf-8", newline="") as f:
+    f.write(content)
+PY
+
+  install_dotfiles >/dev/null
+  assert_false "absent ~/.claude-gamma should not be created" test -e "$HOME/.claude-gamma"
+
+  # Snapshot bytes after first run and verify second run is byte-identical with zero backups
+  cp "$HOME/.claude/settings.json" "$HOME/claude.after1"
+  cp "$HOME/.codex/config.toml" "$HOME/codex.after1"
+  cp "$HOME/.codex/hooks.json" "$HOME/codex-hooks.after1"
+  cp "$HOME/.gemini/settings.json" "$HOME/gemini.after1"
+  install_dotfiles >/dev/null
+  cmp -s "$HOME/claude.after1" "$HOME/.claude/settings.json" || fail "second install should not rewrite Claude settings.json"
+  cmp -s "$HOME/codex.after1" "$HOME/.codex/config.toml" || fail "second install should not rewrite Codex config.toml"
+  cmp -s "$HOME/codex-hooks.after1" "$HOME/.codex/hooks.json" || fail "second install should not rewrite Codex hooks.json"
+  cmp -s "$HOME/gemini.after1" "$HOME/.gemini/settings.json" || fail "second install should not rewrite Gemini settings.json"
+  assert_eq 0 "$(find "$DOTFILES_BACKUP_ROOT" -type f 2>/dev/null | awk 'END { print NR + 0 }')" \
+    "repeat install should create zero backups"
+
+  # Verify strict parity, exclusions, preserved custom timeout/hooks, and byte-stable [hooks.state]
+  python3 - "$TEST_ROOT" "$HOME" <<'PY'
+import json, os, re, sys, tomllib
+
+root, home = sys.argv[1], sys.argv[2]
+export_re = re.compile(r"^export\s+([A-Z0-9_]+)='([^']*)'\s*$")
+def load_sh(rel):
+    out = {}
+    with open(os.path.join(root, rel), "r", encoding="utf-8") as f:
+        for line in f:
+            m = export_re.match(line.strip())
+            if m:
+                out[m.group(1)] = m.group(2)
+    return out
+
+common = load_sh("ai/shared/agent-env-common.sh")
+editors = load_sh("ai/shared/agent-env-editors.sh")
+
+with open(os.path.join(home, ".claude/settings.json"), "r", encoding="utf-8") as f:
+    claude = json.load(f)
+c_env = claude["env"]
+assert c_env["BASH_DEFAULT_TIMEOUT_MS"] == "90000", c_env
+assert "EDITOR" not in c_env and "VISUAL" not in c_env and "GIT_SSH_COMMAND" not in c_env, c_env
+for k, v in common.items():
+    assert c_env[k] == v and isinstance(c_env[k], str), (k, c_env.get(k))
+# Orca hook preserved alongside pre-tool-guard --harness claude
+matchers = [e.get("matcher") for e in claude["hooks"]["PreToolUse"]]
+assert "*" in matchers and "Bash" in matchers, matchers
+claude_guard_cmds = [h.get("command", "") for e in claude["hooks"]["PreToolUse"] for h in e.get("hooks", []) if "pre-tool-guard.sh" in h.get("command", "")]
+assert len(claude_guard_cmds) == 1 and "--harness claude" in claude_guard_cmds[0], claude_guard_cmds
+
+# Gemini hook preserves rtk-hook-gemini.sh, migrates 10ms -> 10000ms, and adds --harness gemini
+with open(os.path.join(home, ".gemini/settings.json"), "r", encoding="utf-8") as f:
+    gemini = json.load(f)
+gem_hooks = [h for e in gemini["hooks"]["BeforeTool"] for h in e.get("hooks", [])]
+assert any("rtk-hook-gemini.sh" in h.get("command", "") for h in gem_hooks), gem_hooks
+gem_guard = [h for h in gem_hooks if "pre-tool-guard.sh" in h.get("command", "") and "--harness gemini" in h.get("command", "")]
+assert len(gem_guard) == 1 and gem_guard[0]["timeout"] == 10000, gem_guard
+assert os.path.islink(os.path.join(home, ".gemini/hooks/pre-tool-guard.sh"))
+
+# Codex hooks.json keeps Orca at index 0, preserves unrelated Edit wrapper at index 1, and appends Bash guard at trailing index 2
+with open(os.path.join(home, ".codex/hooks.json"), "r", encoding="utf-8") as f:
+    codex_hooks = json.load(f)
+cpre = codex_hooks["hooks"]["PreToolUse"]
+assert len(cpre) == 3, cpre
+assert cpre[0]["hooks"][0]["command"] == "echo orca-codex", cpre[0]
+assert cpre[1]["matcher"] == "Edit" and cpre[1]["hooks"][0]["command"] == "my-wrapper pre-tool-guard.sh", cpre[1]
+assert cpre[2]["matcher"] == "Bash" and "--harness codex" in cpre[2]["hooks"][0]["command"], cpre[2]
+assert os.path.islink(os.path.join(home, ".codex/hooks/pre-tool-guard.sh"))
+
+codex_text = open(os.path.join(home, ".codex/config.toml"), "r", encoding="utf-8", newline="").read()
+assert "# Top comment preserved\r\n" in codex_text
+assert '[hooks.state."/Users/tester/.codex/hooks.json:pre_tool_use:0:0"]\r\ntrusted_hash = "sha256:deadbeef"\r\n' in codex_text
+assert "[features]\r\nhooks = true\r\n" in codex_text
+codex = tomllib.loads(codex_text)
+assert "[shell_environment_policy.set]" in codex["notes"]["doc"] and 'fake = "value"' in codex["notes"]["doc"]
+x_env = codex["shell_environment_policy"]["set"]
+assert x_env["NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S"] == "abc123"
+assert x_env["EDITOR"] == "false"
+assert "# keep comment" in codex_text and "# keep pager comment" in codex_text
+assert "GIT_SSH_COMMAND" not in x_env
+for k, v in {**common, **editors}.items():
+    assert x_env[k] == v, (k, x_env.get(k))
+PY
+
+  # Verify optional ~/.claude-gamma is reconciled when present (both env and hook)
+  mkdir -p "$HOME/.claude-gamma"
+  install_dotfiles >/dev/null
+  assert_true "existing ~/.claude-gamma settings.json should receive managed env" \
+    grep -Fq '"GIT_TERMINAL_PROMPT": "0"' "$HOME/.claude-gamma/settings.json"
+  assert_true "existing ~/.claude-gamma should symlink and register pre-tool-guard --harness claude" \
+    grep -Fq -- '--harness claude' "$HOME/.claude-gamma/settings.json"
+  assert_true "existing ~/.claude-gamma hook symlink should exist" test -L "$HOME/.claude-gamma/hooks/pre-tool-guard.sh"
+  assert_false "~/.claude-gamma settings.json must not include EDITOR" \
+    grep -Fq '"EDITOR"' "$HOME/.claude-gamma/settings.json"
+
+  # Verify atomic Claude validation: malformed env must not partially write hooks
+  printf '{"env": []}\n' > "$HOME/.claude/settings.json"
+  if install_dotfiles > "$HOME/bad-env.out" 2>&1; then
+    fail "install_dotfiles should fail on malformed Claude env"
+  fi
+  assert_eq '{"env": []}' "$(cat "$HOME/.claude/settings.json")" "malformed Claude env must not be partially modified with hooks"
+
+  # Verify malformed configs are preserved untouched and cause non-zero status
+  printf '{broken json\n' > "$HOME/.claude/settings.json"
+  printf '[broken toml\n' > "$HOME/.codex/config.toml"
+  if install_dotfiles > "$HOME/bad.out" 2>&1; then
+    fail "install_dotfiles should return non-zero when live harness config is malformed"
+  fi
+  assert_eq '{broken json' "$(cat "$HOME/.claude/settings.json")" "malformed Claude settings must stay untouched"
+  assert_eq '[broken toml' "$(cat "$HOME/.codex/config.toml")" "malformed Codex config must stay untouched"
+  assert_true "malformed warning should name Claude settings" grep -Fq 'settings.json' "$HOME/bad.out"
+  assert_true "malformed warning should name Codex config" grep -Fq 'config.toml' "$HOME/bad.out"
+
+  # Verify ensure_ai_directory propagates mv failure, restores legacy symlink, and install_ai_links does not write through it (claude, claude-gamma alias, codex, gemini)
+  local ai_fail_home="$TEST_SUITE_ROOT/ai-fail-home"
+  local fake_root="$TEST_SUITE_ROOT/ai-fail-root"
+  mkdir -p "$ai_fail_home" "$fake_root/ai/claude" "$fake_root/ai/codex" "$fake_root/ai/gemini" "$fake_root/ai/shared" "$fake_root/ai/hooks"
+  printf '# shared\n' > "$fake_root/ai/shared/AGENTS.md"
+  printf '# prefs\n' > "$fake_root/ai/shared/cua-driver-prefs.md"
+  printf '#!/bin/sh\n' > "$fake_root/ai/hooks/pre-tool-guard.sh"
+  ln -s "$fake_root/ai/claude" "$ai_fail_home/.claude"
+  ln -s "$ai_fail_home/.claude" "$ai_fail_home/.claude-gamma"
+  ln -s "$fake_root/ai/codex" "$ai_fail_home/.codex"
+  ln -s "$fake_root/ai/gemini" "$ai_fail_home/.gemini"
+  if (
+    HOME="$ai_fail_home"
+    XDG_CONFIG_HOME="$ai_fail_home/xdg"
+    DOTFILES_ROOT="$fake_root"
+    mv() { return 1; }
+    install_ai_links >/dev/null 2>&1
+  ); then
+    fail "install_ai_links should return non-zero when legacy mv fails"
+  fi
+  assert_true "ensure_ai_directory should restore legacy claude symlink on mv failure" test -L "$ai_fail_home/.claude"
+  assert_true "ensure_ai_directory should restore legacy codex symlink on mv failure" test -L "$ai_fail_home/.codex"
+  assert_true "ensure_ai_directory should restore legacy gemini symlink on mv failure" test -L "$ai_fail_home/.gemini"
+  assert_false "install_ai_links must not write settings.json through restored legacy claude or gamma symlink" test -e "$fake_root/ai/claude/settings.json"
+  assert_false "install_ai_links must not write hooks through restored legacy claude symlink" test -e "$fake_root/ai/claude/hooks/pre-tool-guard.sh"
+  assert_false "install_ai_links must not write hooks.json through restored legacy codex symlink" test -e "$fake_root/ai/codex/hooks.json"
+  assert_false "install_ai_links must not write config.toml through restored legacy codex symlink" test -e "$fake_root/ai/codex/config.toml"
+  assert_false "install_ai_links must not write settings.json through restored legacy gemini symlink" test -e "$fake_root/ai/gemini/settings.json"
+  rm -rf "$ai_fail_home" "$fake_root"
+
+  # Verify HOME containing an apostrophe generates valid shell-quoted hook commands
+  local apos_home="$TEST_SUITE_ROOT/o'brien"
+  mkdir -p "$apos_home"
+  (
+    HOME="$apos_home"
+    XDG_CONFIG_HOME="$apos_home/xdg"
+    export HOME XDG_CONFIG_HOME
+    install_dotfiles >/dev/null
+    python3 - "$apos_home" <<'PY'
+import json, os, shlex, sys
+h = sys.argv[1]
+for rel, ev, flag in [
+    (".claude/settings.json", "PreToolUse", "claude"),
+    (".gemini/settings.json", "BeforeTool", "gemini"),
+    (".codex/hooks.json", "PreToolUse", "codex"),
+]:
+    d = json.load(open(os.path.join(h, rel)))
+    cmds = [x["command"] for g in d["hooks"][ev] for x in g["hooks"] if f"--harness {flag}" in x["command"]]
+    assert len(cmds) == 1, (rel, cmds)
+    parsed = shlex.split(cmds[0])
+    assert parsed[1:] == ["--harness", flag] and os.path.exists(parsed[0]), parsed
+PY
+  )
+  rm -rf "$apos_home"
+
+  # Verify ./install.sh --links-only invokes ONLY install_dotfiles, and full mode continues past reconcile warnings
+  local calls_log="$HOME/links-only.calls"
+  (
+    # shellcheck source=../../install.sh
+    source "$TEST_ROOT/install.sh"
+    detect_platform() { printf 'detect_platform\n' >> "$calls_log"; }
+    install_packages() { printf 'install_packages\n' >> "$calls_log"; }
+    install_hack_nerd_font() { printf 'install_hack_nerd_font\n' >> "$calls_log"; }
+    install_prezto() { printf 'install_prezto\n' >> "$calls_log"; }
+    install_dotfiles() { printf 'install_dotfiles\n' >> "$calls_log"; }
+    configure_skillshare() { printf 'configure_skillshare\n' >> "$calls_log"; }
+    sync_neovim_plugins() { printf 'sync_neovim_plugins\n' >> "$calls_log"; }
+    ensure_zsh_login_shell() { printf 'ensure_zsh_login_shell\n' >> "$calls_log"; }
+    main --links-only >/dev/null
+  )
+  assert_eq "install_dotfiles" "$(cat "$calls_log")" "--links-only must call only install_dotfiles"
+
+  local full_calls="$HOME/full.calls"
+  (
+    # shellcheck source=../../install.sh
+    source "$TEST_ROOT/install.sh"
+    detect_platform() { PLATFORM=macos; PACKAGE_MANAGER=brew; }
+    install_packages() { printf 'install_packages\n' >> "$full_calls"; }
+    install_hack_nerd_font() { printf 'install_hack_nerd_font\n' >> "$full_calls"; }
+    install_prezto() { printf 'install_prezto\n' >> "$full_calls"; }
+    install_dotfiles() { printf 'install_dotfiles\n' >> "$full_calls"; return 1; }
+    configure_skillshare() { printf 'configure_skillshare\n' >> "$full_calls"; }
+    sync_neovim_plugins() { printf 'sync_neovim_plugins\n' >> "$full_calls"; }
+    ensure_zsh_login_shell() { printf 'ensure_zsh_login_shell\n' >> "$full_calls"; }
+    if main >/dev/null 2>&1; then
+      exit 1
+    fi
+    exit 0
+  ) || fail "full install should continue remaining steps then return non-zero on dotfiles warning"
+  assert_true "full install should still run configure_skillshare after dotfiles warning" grep -Fq 'configure_skillshare' "$full_calls"
+  assert_true "full install should still run ensure_zsh_login_shell after dotfiles warning" grep -Fq 'ensure_zsh_login_shell' "$full_calls"
+
+  # Verify a failing non-AI template link propagates non-zero even when install_dotfiles is called under `||`
+  local fail_link_home="$TEST_SUITE_ROOT/fail-link-home"
+  mkdir -p "$fail_link_home"
+  (
+    HOME="$fail_link_home"
+    XDG_CONFIG_HOME="$fail_link_home/xdg"
+    export HOME XDG_CONFIG_HOME
+    ensure_symlink() {
+      if [[ "$2" == "$HOME/.zshrc" ]]; then
+        return 1
+      fi
+      command true
+    }
+    local st=0
+    install_dotfiles >/dev/null 2>&1 || st=$?
+    [[ "$st" -ne 0 ]] || exit 1
+  ) || fail "failing template link must propagate non-zero through install_dotfiles under ||"
+  rm -rf "$fail_link_home"
+
+  finish_test "harness env reconciliation, parity, malformed fail-safe, and --links-only"
+}
+
 # All native CLI checks use a disposable home and explicit config/state roots.
 new_home
 require_command skillshare
@@ -708,6 +1267,9 @@ new_home; test_cleanup_archives_ambiguous_state
 new_home; test_cleanup_archives_uncertain_spf13_state
 new_home; test_cleanup_preserves_vim_when_brew_query_fails
 new_home; test_login_shell_reconciliation
+new_home; test_agent_zsh_env_and_startup_safety
+new_home; test_timeout_kill_grace_terminates_descendants
+new_home; test_harness_env_reconciliation_and_links_only
 
 printf '1..%d\n' "$TESTS_RUN"
 

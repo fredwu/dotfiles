@@ -13,11 +13,17 @@ if [[ "$OSTYPE" == darwin* ]]; then
   export BROWSER='open'
 fi
 
+_dotfiles_zprofile_root="${${(%):-%N}:A:h:h}"
+[[ -f "$_dotfiles_zprofile_root/zsh/agent-env.zsh" ]] || _dotfiles_zprofile_root="$HOME/.dotfiles"
+if [[ -f "$_dotfiles_zprofile_root/zsh/agent-env.zsh" ]]; then
+  source "$_dotfiles_zprofile_root/zsh/agent-env.zsh"
+fi
+
 #
 # Codex MCP credentials
 #
 
-if [[ "$OSTYPE" == darwin* ]]; then
+if [[ "$OSTYPE" == darwin* && -z "${GITHUB_PERSONAL_ACCESS_TOKEN:-}" ]] && ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
   github_personal_access_token="$(/usr/bin/security find-generic-password -a "$USER" -s codex-github-mcp-token -w 2>/dev/null)"
 
   if [[ -n "$github_personal_access_token" ]]; then
@@ -57,11 +63,16 @@ typeset -gU cdpath fpath mailpath path
 # )
 
 # Set the list of directories that Zsh searches for programs.
-path=(
-  "$HOME/.local/bin"
-  /usr/local/{bin,sbin}
-  $path
-)
+if ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_shell; }; then
+  path=(
+    "$HOME/.local/bin"
+    /usr/local/{bin,sbin}
+    $path
+  )
+fi
+if typeset -f dotfiles_append_homebrew_path >/dev/null 2>&1; then
+  dotfiles_append_homebrew_path
+fi
 
 #
 # Less
@@ -100,4 +111,9 @@ case ":$PATH:" in *":$HOME/.kiri/bin:"*) ;; *) export PATH="$PATH:$HOME/.kiri/bi
 
 
 # Added by Antigravity CLI installer
-export PATH="/Users/fredwu/.local/bin:$PATH"
+case ":${PATH:-}:" in *":/Users/fredwu/.local/bin:"*) ;; *) export PATH="${PATH:+$PATH:}/Users/fredwu/.local/bin" ;; esac
+
+if typeset -f dotfiles_apply_agent_env >/dev/null 2>&1; then
+  dotfiles_apply_agent_env "$_dotfiles_zprofile_root"
+fi
+unset _dotfiles_zprofile_root

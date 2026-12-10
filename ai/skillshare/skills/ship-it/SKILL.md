@@ -19,9 +19,14 @@ Push the current branch to its tracking remote (setting upstream if none is conf
 
 ## 3. Monitor CI and fix failures
 
-Locate the CI runs or checks for the pushed commit (using host PR/CI tools when a PR is active, `gh run list` / `gh run watch`, or the project's configured CI CLI). If the repository has no CI configured, note that and proceed to deploy.
+Locate the CI runs or checks for the pushed commit (using host PR/CI tools when a PR is active, `gh run list`, or the project's configured CI CLI). If the repository has no CI configured, note that and proceed to deploy.
 
-Wait for CI to complete using event/watch tools where available rather than aggressive polling. When a check fails:
+Wait for CI to complete without unbounded foreground waits or aggressive polling:
+
+- Prefer reactive host PR/CI watch tools when active (following the host runtime's wait controls).
+- Otherwise bound CLI watch calls with `timeout -k <grace> <duration>` (for example `timeout -k 10 300 gh run watch <run-id> --exit-status`). When a bounded watch expires, inspect run status (such as `gh run view <run-id>`) for queued, stuck, or approval-gated jobs before starting another bounded wait; stop and report with evidence if a run is waiting on manual approval or remains stalled.
+
+When a check fails:
 
 - Read the failure logs and diagnose the root cause. Do not mask symptoms, weaken checks, or blindly retry—only rerun without code changes when logs confirm a transient infrastructure flake.
 - Fix the root cause locally, add a focused regression test when practical, verify the affected checks locally, commit the fix, and push again.

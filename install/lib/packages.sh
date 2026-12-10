@@ -3,7 +3,7 @@
 # Homebrew installs the same command-line tools on macOS and Linux. `brew install`
 # also upgrades outdated formulae, so each run brings them to their latest release.
 HOMEBREW_FORMULAE=(
-  direnv fd fzf git gnupg lazygit libyaml mise neovim openssl@3
+  coreutils direnv fd fzf git gnupg lazygit libyaml mise neovim openssl@3
   node ripgrep skillshare tree-sitter-cli zoxide
 )
 HOMEBREW_CASKS=(claude-code codex font-hack-nerd-font grok-build)

@@ -70,7 +70,7 @@ hook, repo_a, repo_b, repo_bad, tmp_base = sys.argv[1:6]
 passed = 0
 failed = 0
 
-def run_hook(payload, env_extra=None):
+def run_hook(payload, env_extra=None, cli_args=None, protocol="claude"):
     # Clean ambient Claude/T3/Paseo/Orca env so tests control interactivity deterministically
     env = {
         k: v
@@ -84,7 +84,7 @@ def run_hook(payload, env_extra=None):
         env.update(env_extra)
     t0 = time.perf_counter()
     proc = subprocess.run(
-        [hook],
+        [hook, *(cli_args or [])],
         input=payload if isinstance(payload, str) else json.dumps(payload),
         text=True,
         capture_output=True,
@@ -96,14 +96,18 @@ def run_hook(payload, env_extra=None):
     reason = ""
     if out:
         parsed = json.loads(out)
-        hso = parsed["hookSpecificOutput"]
-        decision = hso["permissionDecision"]
-        reason = hso.get("permissionDecisionReason", "")
+        if protocol == "gemini":
+            decision = parsed["decision"]
+            reason = parsed.get("reason", "")
+        else:
+            hso = parsed["hookSpecificOutput"]
+            decision = hso["permissionDecision"]
+            reason = hso.get("permissionDecisionReason", "")
     return proc.returncode, decision, reason, elapsed_ms, proc.stderr
 
-def check(name, expected_decision, payload, env_extra=None, reason_substr=None):
+def check(name, expected_decision, payload, env_extra=None, reason_substr=None, cli_args=None, protocol="claude"):
     global passed, failed
-    rc, decision, reason, ms, stderr = run_hook(payload, env_extra)
+    rc, decision, reason, ms, stderr = run_hook(payload, env_extra, cli_args=cli_args, protocol=protocol)
     ok = rc == 0 and decision == expected_decision
     if ok and reason_substr:
         ok = reason_substr in reason
@@ -477,6 +481,219 @@ if require_policy(persumi, "persumi policy exists"):
     check("persumi: ask docker -Hunix compose down -v", "ask", mk("docker -Hunix:///var/run/docker.sock compose down -v", cwd=persumi), INTERACTIVE_CLI, "[ask-docker-volume-destruction]")
     check("persumi: ask docker system prune --volumes", "ask", mk("docker system prune --volumes -f", cwd=persumi), INTERACTIVE_CLI, "[ask-docker-volume-destruction]")
     check("persumi: allow mix test --exclude ci_skip", "allow", mk("mix test --exclude ci_skip", cwd=persumi), INTERACTIVE_CLI)
+
+# 8b. Built-in hang guardrails & multi-harness protocol tests
+# Rule 1: Interactive editors, monitors, pagers, Git modes (even in unguarded repo_b)
+check("hang: deny vim in unguarded repo", "deny", mk("vim foo.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny vim -v (Vi mode)", "deny", mk("vim -v notes.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny vim -V (verbose interactive)", "deny", mk("vim -V notes.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny vim -- --version", "deny", mk("vim -- --version", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny vim -- --help", "deny", mk("vim -- --help", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny nano -v (view interactive)", "deny", mk("nano -v notes.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: allow nano -V (version)", "allow", mk("nano -V", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny bare nvim", "deny", mk("nvim foo.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny bare nvim --headless", "deny", mk("nvim --headless foo.txt", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: deny single-window nvim --headless +q", "deny", mk("nvim --headless -o a b +q", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-editor]")
+check("hang: allow nvim --version", "allow", mk("nvim --version", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow nvim --headless +qa", "allow", mk("nvim --headless '+Lazy! restore' +qa", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow vim --version", "allow", mk("vim --version", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny htop", "deny", mk("htop", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-monitor]")
+check("hang: deny top on darwin", "deny", mk("top", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_PLATFORM": "darwin"}, "[hang-interactive-monitor]")
+check("hang: deny top -n 1 on darwin", "deny", mk("top -n 1", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_PLATFORM": "darwin"}, "[hang-interactive-monitor]")
+check("hang: deny top -l 0 on darwin", "deny", mk("top -l 0", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_PLATFORM": "darwin"}, "[hang-interactive-monitor]")
+check("hang: allow top -l 1 on darwin", "allow", mk("top -l 1", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_PLATFORM": "darwin"})
+check("hang: allow top -bn1 on linux", "allow", mk("top -bn1", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_PLATFORM": "linux"})
+check("hang: deny bare less", "deny", mk("less README.md", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-pager]")
+check("hang: deny producer | less", "deny", mk("cat README.md | less", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-pager]")
+check("hang: deny less >/dev/tty", "deny", mk("less /etc/services >/dev/tty", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-pager]")
+check("hang: deny less >/dev/tty | cat", "deny", mk("less /etc/services >/dev/tty | cat", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-pager]")
+check("hang: allow man ls | col -b", "allow", mk("man ls | col -b", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow man ls >/tmp/ls.txt", "allow", mk("man ls >/tmp/ls.txt", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow double-quoted man arg >/tmp/ls.txt", "allow", mk('man "ls" >/tmp/ls.txt', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny git rebase -i", "deny", mk("git rebase -i HEAD~3", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: deny git rebase --rebase-merges -i", "deny", mk("git rebase --rebase-merges -i HEAD~2", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: allow git rebase -Xignore-space-change main", "allow", mk("git rebase -Xignore-space-change main", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny git add -p", "deny", mk("git add -p", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: deny git add -vp -- file", "deny", mk("git add -vp -- file", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: allow git stash show -p", "allow", mk("git stash show -p", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow git stash list -p", "allow", mk("git stash list -p", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny git stash push -p", "deny", mk("git stash push -p", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: deny git stash -p -- src/foo", "deny", mk("git stash -p -- src/foo", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: allow git add file", "allow", mk("git add foo.txt", cwd=repo_b), INTERACTIVE_CLI)
+
+# Rule 2: Unbounded follow/watch vs kill-enforced timeout/gtimeout (including global opts and --foreground/shell wrappers)
+check("hang: deny tail -f", "deny", mk("tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: allow tail -n 50", "allow", mk("tail -n 50 /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny timeout 0 tail -f", "deny", mk("timeout 0 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny timeout 10 tail -f without -k", "deny", mk("timeout 10 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny timeout -k 0 60 tail -f", "deny", mk("timeout -k 0 60 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny timeout --foreground -k 5 60 tail -f", "deny", mk("timeout --foreground -k 5 60 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny timeout -k 5 60 sh -c tail -f (shell wrapper needs -s KILL)", "deny", mk("timeout -k 5 60 sh -c 'tail -f /tmp/app.log'", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: allow timeout -s KILL 60 sh -c tail -f", "allow", mk("timeout -s KILL 60 sh -c 'tail -f /tmp/app.log'", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny gtimeout --kill-after=0s 60 gh run watch", "deny", mk("gtimeout --kill-after=0s 60 gh run watch 123", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny gh run -R o/r watch 1", "deny", mk("gh run -R o/r watch 1", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: allow timeout -k 5 60 tail -f", "allow", mk("timeout -k 5 60 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow timeout -s KILL 30 tail -f", "allow", mk("timeout -s KILL 30 tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow gtimeout -k 5 60 gh run watch", "allow", mk("gtimeout -k 5 60 gh run watch 123", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny gtimeout unprefixed mix in repo_a", "deny", mk("gtimeout -k 5 60 mix test", cwd=repo_a), INTERACTIVE_CLI, "require-mise")
+check("hang: deny docker logs -f", "deny", mk("docker logs -f web", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny docker --context default logs -f web", "deny", mk("docker --context default logs -f web", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny docker container logs -f web", "deny", mk("docker container logs -f web", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny docker compose -f dc.yml logs -f", "deny", mk("docker compose -f dc.yml logs -f", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: allow docker compose -f dc.yml logs --tail 50", "allow", mk("docker compose -f dc.yml logs --tail 50", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny kubectl logs -f", "deny", mk("kubectl logs -f pod/web", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny kubectl -n default logs -f pod/web", "deny", mk("kubectl -n default logs -f pod/web", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny kubectl --context prod get pods -w", "deny", mk("kubectl --context prod get pods -w", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: allow kubectl get pods --watch=false", "allow", mk("kubectl get pods --watch=false", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow kubectl get pods -w=false", "allow", mk("kubectl get pods -w=false", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny git rebase -S -i main", "deny", mk("git rebase -S -i main", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-git]")
+check("hang: allow git rebase -Skid main (optional attached keyid)", "allow", mk("git rebase -Skid main", cwd=repo_b), INTERACTIVE_CLI)
+
+# Rule 3: Unredirected shell backgrounding (`&`), order-dependent fds, pipelines, &&/|| lists, quotes, and reachable wait
+check("hang: deny unredirected background &", "deny", mk("sleep 10 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny stdout-only redirected background &", "deny", mk("sleep 10 >/tmp/s.log &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny wrong-order 2>&1 >/dev/null &", "deny", mk("sleep 2 2>&1 >/dev/null &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny fd3 3>/dev/null 2>/dev/null & (stdout open)", "deny", mk("sleep 30 3>/dev/null 2>/dev/null &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny read-write fd2 2<>/dev/null 2>&1 & (stdout open)", "deny", mk("sleep 30 2<>/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny named-fd {fd}>&1 >/dev/null 2>&1 &", "deny", mk("sleep 5 {fd}>&1 >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny reassigned named-fd {fd}>&1 {fd}>/dev/null >/dev/null 2>&1 &", "deny", mk("sleep 2 {fd}>&1 {fd}>/dev/null >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow named-fd duplicating stdin {fd}<&0 >/dev/null 2>&1 &", "allow", mk("sleep 2 {fd}<&0 >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny duplicated fd3 3>&1 >/dev/null 2>&1 & (fd3 keeps tool pipe)", "deny", mk("sleep 30 3>&1 >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow closed duplicated fd3 3>&1 >/dev/null 2>&1 3>&- &", "allow", mk("sleep 30 3>&1 >/dev/null 2>&1 3>&- &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny fd3 re-dup 3>&1 >/dev/null 2>/dev/null 2>&3 &", "deny", mk("sleep 30 3>&1 >/dev/null 2>/dev/null 2>&3 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny cross-fd device alias 1>/dev/stderr 2>/dev/null &", "deny", mk("sleep 30 1>/dev/stderr 2>/dev/null &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny cross-fd device alias >/dev/fd/2 2>/dev/null &", "deny", mk("sleep 30 >/dev/fd/2 2>/dev/null &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny cross-fd device alias 2>/dev/stdout >/dev/null &", "deny", mk("sleep 30 2>/dev/stdout >/dev/null &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny cross-fd proc alias >/proc/self/fd/1 2>&1 &", "deny", mk("sleep 30 >/proc/self/fd/1 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny background pipeline with unredirected stage1 stderr", "deny", mk("server | cat >/tmp/x 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny background pipeline stage1 1>&2 2>/dev/null (stdout to tool stderr)", "deny", mk("sleep 30 1>&2 2>/dev/null | cat >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow background pipeline stage1 2>&1 | cat >/dev/null 2>&1 &", "allow", mk("sleep 30 2>&1 | cat >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow background |& pipeline redirected at final stage", "allow", mk("server |& cat >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny |& with 3>&2 (explicit redir runs before implicit 2>&1)", "deny", mk("sleep 30 3>&2 |& cat >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny |& with 1>&2 (stdout copies tool stderr before implicit 2>&1)", "deny", mk("sleep 30 1>&2 |& cat >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow background pipeline with all stderr redirected", "allow", mk("server 2>/tmp/err | cat >/tmp/x 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny backgrounded && list without outer redirect", "deny", mk("cd /tmp && sleep 3 >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny brace group with inner-only redirect (holds pipe in bash)", "deny", mk("{ sleep 100 >/dev/null 2>&1; } &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow brace group with outer redirect after semicolon", "allow", mk("echo hi; { sleep 100; } >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow subshell with outer redirect after newline", "allow", mk("echo hi\n( sleep 100; echo x ) >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny subshell with only first inner cmd redirected", "deny", mk("( sleep 1 >/dev/null 2>&1; sleep 100 ) &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny brace group with only first inner cmd redirected", "deny", mk("{ sleep 1 >/dev/null 2>&1; sleep 100; } &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny subshell && chain with only inner redirect", "deny", mk("( cd app && npm install >/dev/null 2>&1 && npm run dev ) &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny subshell with inner redirect + tail -f", "deny", mk("( echo hi >/dev/null 2>&1; tail -f x ) &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny subshell redirected to /dev/tty &", "deny", mk("( sleep 100 ) >/dev/tty &", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow wrapped redirected backgrounded && list", "allow", mk("( cd /tmp && sleep 3 ) </dev/null >/dev/null 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow single-cmd redirected subshell &", "allow", mk("( sleep 100 >/dev/null 2>&1 ) &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow fully redirected background &", "allow", mk("sleep 10 </dev/null >/tmp/s.log 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow double-quoted redirected background &", "allow", mk('nohup ./server "arg" </dev/null >/tmp/s.log 2>&1 &', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow fully redirected background tail -f", "allow", mk("tail -f /tmp/app.log </dev/null >/tmp/out 2>&1 &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow &>/tmp/s.log background &", "allow", mk("sleep 10 &>/tmp/s.log &", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow self-joining background batch with bare wait", "allow", mk("echo a & echo b & wait", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow single background job with double-quoted wait \"$!\"", "allow", mk('sleep 1 & wait "$!"', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny single background job with single-quoted wait '$!'", "deny", mk("sleep 30 & wait '$!'", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny quoted command \"wait\" '$!'", "deny", mk('sleep 30 & "wait" \'$!\'', cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny quoted command 'wait' '$!'", "deny", mk("sleep 30 & 'wait' '$!'", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm exit before wait (single line)", "deny", mk("sleep 5 & case x in x) exit;; esac; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm exit before wait (multiline)", "deny", mk("sleep 5 & case x in\nx) exit ;;\nesac\nwait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm parenthesized return before wait", "deny", mk("sleep 5 & case x in a) echo;; (x) return 1;; esac; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm inside brace group with alternation exit before wait", "deny", mk("sleep 2 & { case x in a|x) exit;; esac; }; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm brace group exit before wait", "deny", mk("sleep 2 & case x in x) { exit; };; esac; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case-arm leading redirect exit before wait", "deny", mk("sleep 2 & case x in x) > /dev/null exit;; esac; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny case with newline in before exit and wait", "deny", mk("sleep 2 & case x\nin x) exit;; esac; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny builtin exit before wait", "deny", mk("sleep 5 & builtin exit; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow command -v exit before wait (lookup only)", "allow", mk("sleep 2 & command -v exit; wait", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow case without exit before wait", "allow", mk("sleep 5 & case x in x) echo hi;; esac; wait", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny two-job batch with wait $! (only joins second job)", "deny", mk("echo a & echo b & wait $!", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny wait -n in two-job batch", "deny", mk("sleep 30 & sleep 1 & wait -n", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny conditional wait after false && wait", "deny", mk("sleep 5 & false && wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny unreachable wait after exit 0", "deny", mk("sleep 30 & exit 0; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny conditional exit before wait (true && exit)", "deny", mk("sleep 30 & true && exit; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny conditional exit before wait (test || exit 1)", "deny", mk("sleep 5 & test -f x || exit 1; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny if-block exit before wait", "deny", mk("sleep 5 & if true; then exit; fi; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny brace-group exit before wait", "deny", mk("sleep 5 & { exit; }; wait", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny piped wait (child shell)", "deny", mk("sleep 30 & wait | cat", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny wait inside if false", "deny", mk("sleep 100 & if false; then wait; fi", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny multi-stmt wait inside if false", "deny", mk("sleep 30 & if false; then echo started; wait; fi", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: deny multiline wait inside if false", "deny", mk("sleep 30 & if false; then\nwait\nfi", cwd=repo_b), INTERACTIVE_CLI, "[hang-unredirected-bg]")
+check("hang: allow wait after closed if block", "allow", mk("sleep 5 & if true; then echo hi; fi; wait", cwd=repo_b), INTERACTIVE_CLI)
+
+# Foreground-only exemptions (detached tmux, tmux send-keys, run_in_background, Gemini is_background) while still enforcing repo guardrails
+check("hang: allow tmux new-session -d tail -f", "allow", mk("tmux new-session -d 'tail -f /tmp/app.log'", cwd=repo_b), INTERACTIVE_CLI)
+check("hang: deny attached tmux new-session -sdev tail -f", "deny", mk("tmux new-session -sdev 'tail -f /tmp/app.log'", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny attached tmux new-session -As dev tail -f", "deny", mk("tmux new-session -As dev tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny attached tmux new-session -f active tail -f", "deny", mk("tmux new-session -f active tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: tmux new-session -ds x still enforces repo_a policy", "deny", mk("tmux new-session -ds x mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("hang: deny attached tmux new-session unquoted tail -f", "deny", mk("tmux new-session tail -f /tmp/app.log", cwd=repo_b), INTERACTIVE_CLI, "[hang-unbounded-watch]")
+check("hang: deny attached tmux new-session top", "deny", mk("tmux new-session 'top'", cwd=repo_b), INTERACTIVE_CLI, "[hang-interactive-monitor]")
+check("hang: allow tmux send-keys nvim", "allow", mk("tmux send-keys -t dev 'nvim foo.txt' Enter", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_TMUX_PANE_PATH": repo_b})
+check("hang: tmux send-keys still enforces repo_a policy", "deny", mk("tmux send-keys -t dev 'mise exec -- mix ecto.drop' Enter", cwd=repo_b), {**INTERACTIVE_CLI, "PRE_TOOL_GUARD_TMUX_PANE_PATH": repo_a}, "[no-ecto-drop]")
+bg_tail = {"tool_name": "Bash", "cwd": repo_b, "permission_mode": "default", "tool_input": {"command": "tail -f /tmp/app.log", "run_in_background": True}}
+check("hang: allow run_in_background tail -f", "allow", bg_tail, INTERACTIVE_CLI)
+bg_drop = {"tool_name": "Bash", "cwd": repo_a, "permission_mode": "default", "tool_input": {"command": "mise exec -- mix ecto.drop", "run_in_background": True}}
+check("hang: run_in_background still enforces repo_a policy", "deny", bg_drop, INTERACTIVE_CLI, "[no-ecto-drop]")
+
+# Data commands & quoted heredocs do not false-trigger hang rules
+check("hang: allow rg mentioning tail -f", "allow", mk('rg "tail -f" README.md', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow echo mentioning vim", "allow", mk('echo "vim && gh run watch"', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow git commit -m mentioning less", "allow", mk('git commit -m "avoid less and tail -f"', cwd=repo_b), INTERACTIVE_CLI)
+check("hang: allow cat quoted heredoc mentioning nvim", "allow", mk("cat <<'EOF'\nnvim foo\ntail -f bar\nEOF", cwd=repo_b), INTERACTIVE_CLI)
+
+# Multi-harness protocol tests: Gemini BeforeTool + dir_path + is_background, Codex PreToolUse + fail-closed ask/malformed, launch errors
+def mk_gemini(cmd, cwd=repo_b, dir_path=None, is_background=False):
+    ti = {"command": cmd}
+    if dir_path is not None:
+        ti["dir_path"] = dir_path
+    if is_background:
+        ti["is_background"] = True
+    return {"hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "cwd": cwd, "tool_input": ti}
+
+check("gemini: allow harmless command", "allow", mk_gemini("ls -la", cwd=repo_b), {}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow is_background tail -f", "allow", mk_gemini("tail -f /tmp/x", cwd=repo_b, is_background=True), {}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny built-in hang tail -f", "deny", mk_gemini("tail -f /tmp/x", cwd=repo_b), {}, "[hang-unbounded-watch]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: dir_path resolves guarded repo_a policy", "deny", mk_gemini("mix test", cwd=repo_b, dir_path=repo_a), {}, "[require-mise]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: ask fails closed to deny even with inherited Claude CLI env", "deny", mk_gemini("mise exec -- mix hourbun.restore a.dump", cwd=repo_a), INTERACTIVE_CLI, "[ask-restore]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny bare git commit without GIT_EDITOR", "deny", mk_gemini("git commit", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git commit -m", "allow", mk_gemini('git commit -m "ok"', cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git commit -u -m", "allow", mk_gemini('git commit -u -m "ok"', cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git commit -am", "allow", mk_gemini('git commit -am "ok"', cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny GIT_EDITOR=vim git commit -m msg --edit", "deny", mk_gemini("GIT_EDITOR=vim git commit -m msg --edit", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow GIT_EDITOR=vim git commit -m msg --edit --no-edit", "allow", mk_gemini("GIT_EDITOR=vim git commit -m msg --edit --no-edit", cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny GIT_EDITOR=vim git -c core.editor=true commit (GIT_EDITOR beats core.editor)", "deny", mk_gemini("GIT_EDITOR=vim git -c core.editor=true commit", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git -c core.editor=true commit when GIT_EDITOR unset", "allow", mk_gemini("git -c core.editor=true commit", cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny git commit --squash HEAD without --no-edit", "deny", mk_gemini("git commit --squash HEAD", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny GIT_EDITOR=vim git commit -S0xCAFEBABE (signing key not -C/-F)", "deny", mk_gemini("GIT_EDITOR=vim git commit -S0xCAFEBABE", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny git commit -Smykey (signing key not -m)", "deny", mk_gemini("git commit -Smykey", cwd=repo_b), {"GIT_EDITOR": ""}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git commit -Srelease --no-edit (signing key not -e)", "allow", mk_gemini("git commit -Srelease --no-edit", cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny git commit under TERM=dumb with VISUAL=true EDITOR=vim", "deny", mk_gemini("git commit", cwd=repo_b), {"GIT_EDITOR": "", "TERM": "dumb", "VISUAL": "true", "EDITOR": "vim"}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny git commit under unset TERM with VISUAL=true EDITOR=vim", "deny", mk_gemini("git commit", cwd=repo_b), {"GIT_EDITOR": "", "VISUAL": "true", "EDITOR": "vim"}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow git commit under empty TERM='' with VISUAL=true EDITOR=vim", "allow", mk_gemini("git commit", cwd=repo_b), {"GIT_EDITOR": "", "TERM": "", "VISUAL": "true", "EDITOR": "vim"}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: deny git commit under ambiguous TERM=dumb TERM=$FOO with VISUAL=vim EDITOR=true", "deny", mk_gemini("TERM=dumb TERM=$FOO git commit", cwd=repo_b), {"GIT_EDITOR": "", "TERM": "xterm", "VISUAL": "vim", "EDITOR": "true"}, "[hang-interactive-git]", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow inline GIT_EDITOR=true git commit -m ok", "allow", mk_gemini("GIT_EDITOR=true git commit -m ok", cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: allow inline GIT_EDITOR=true git commit", "allow", mk_gemini("GIT_EDITOR=true git commit", cwd=repo_b), {"GIT_EDITOR": ""}, cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: malformed JSON emits Gemini deny JSON", "deny", "{not valid json", {}, "malformed", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: empty input fails closed", "deny", "", {}, "empty", cli_args=["--harness", "gemini"], protocol="gemini")
+check("gemini: blank command fails closed with --harness gemini", "deny", mk_gemini("   ", cwd=repo_b), {}, "blank", cli_args=["--harness", "gemini"], protocol="gemini")
+
+t3_attended_env = {"CLAUDE_CODE_ENTRYPOINT": "t3-code", "CLAUDE_CODE_SESSION_ATTENDED": "1"}
+check("codex: ask fails closed to deny even under inherited Claude+T3 attended env", "deny", mk("mise exec -- mix hourbun.restore a.dump", cwd=repo_a, mode="default"), t3_attended_env, "[ask-restore]", cli_args=["--harness", "codex"], protocol="codex")
+check("codex: enforce repo_a deny & require-mise", "deny", mk("mix test", cwd=repo_a), t3_attended_env, "[require-mise]", cli_args=["--harness", "codex"], protocol="codex")
+check("codex: deny built-in hang tail -f", "deny", mk("tail -f /tmp/x", cwd=repo_b), t3_attended_env, "[hang-unbounded-watch]", cli_args=["--harness", "codex"], protocol="codex")
+check("codex: non-string command fails closed", "deny", {"tool_name": "Bash", "cwd": repo_b, "tool_input": {"command": 42}}, t3_attended_env, "string", cli_args=["--harness", "codex"], protocol="codex")
+check("claude: missing tool_input fails closed with --harness claude", "deny", {"tool_name": "Bash", "cwd": repo_b}, INTERACTIVE_CLI, "tool_input", cli_args=["--harness", "claude"], protocol="claude")
+
+# Fail-closed exit code 2 on missing python3 or invalid --harness
+rc_miss = subprocess.run([hook, "--harness", "gemini"], input="{}", text=True, capture_output=True, env={"PATH": "/nonexistent", "PRE_TOOL_GUARD_NO_PYTHON_FALLBACK": "1"})
+if rc_miss.returncode == 2 and "python3 not found" in rc_miss.stderr:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [missing python3 fail-closed]: rc={rc_miss.returncode} stderr={rc_miss.stderr!r}")
+
+rc_bad_h = subprocess.run([hook, "--harness", "unknown"], input="{}", text=True, capture_output=True)
+if rc_bad_h.returncode == 2:
+    passed += 1
+else:
+    failed += 1
+    print(f"FAIL [invalid --harness fail-closed]: rc={rc_bad_h.returncode} stderr={rc_bad_h.stderr!r}")
 
 # 9. Latency budget (< 50ms average across 5 ordinary runs)
 times = [check(f"latency run {i}", "allow", mk("mise exec -- mix test"), INTERACTIVE_CLI) for i in range(5)]

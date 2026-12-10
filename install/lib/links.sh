@@ -8,8 +8,8 @@ copy_if_missing() {
     return 0
   fi
 
-  mkdir -p "$(dirname -- "$target")"
-  cp "$source" "$target"
+  mkdir -p "$(dirname -- "$target")" || return 1
+  cp "$source" "$target" || return 1
   log "Created $target"
 }
 
@@ -19,59 +19,104 @@ ensure_ai_directory() {
   local legacy="$DOTFILES_ROOT/ai/$name"
 
   if [[ -L "$target" && -e "$target" && -e "$legacy" && "$target" -ef "$legacy" ]]; then
-    unlink "$target"
-    mv "$legacy" "$target"
+    local orig_link
+    orig_link=$(readlink "$target") || return 1
+    unlink "$target" || return 1
+    if ! mv "$legacy" "$target"; then
+      ln -s "$orig_link" "$target" 2>/dev/null || true
+      return 1
+    fi
     log "Moved $legacy to $target"
   elif [[ -L "$target" ]]; then
     die "cannot replace unexpected AI config link: $target -> $(readlink "$target")"
   elif [[ -e "$target" && ! -d "$target" ]]; then
-    archive_path "$target"
+    archive_path "$target" || return 1
   fi
 
-  mkdir -p "$target"
+  mkdir -p "$target" || return 1
 }
 
-ensure_claude_pre_tool_guard_registered() {
-  local settings="$HOME/.claude/settings.json"
-  local hook_cmd="'$HOME/.claude/hooks/pre-tool-guard.sh'"
+ensure_claude_settings_reconciled() {
+  local claude_dir=${1:-"$HOME/.claude"}
+  local settings="$claude_dir/settings.json"
+  local hook_path="$claude_dir/hooks/pre-tool-guard.sh"
+  local common_env="$DOTFILES_ROOT/ai/shared/agent-env-common.sh"
 
   if ! command -v python3 >/dev/null 2>&1; then
-    return 0
+    warn "python3 not found; skipping Claude settings reconciliation at $settings"
+    return 2
   fi
 
-  python3 - "$settings" "$hook_cmd" <<'PY'
-import json, os, sys
+  python3 - "$settings" "$hook_path" "$common_env" <<'PY'
+import json, os, re, shlex, sys
 
-settings_path, hook_cmd = sys.argv[1], sys.argv[2]
+settings_path, hook_path, common_path = sys.argv[1], sys.argv[2], sys.argv[3]
+hook_cmd = f"{shlex.quote(hook_path)} --harness claude"
+legacy_cmds = {
+    hook_cmd,
+    shlex.quote(hook_path),
+    f"'{hook_path}'",
+    hook_path,
+}
+
+export_re = re.compile(r"^export\s+([A-Z0-9_]+)='([^']*)'\s*$")
+managed_env = {}
+if os.path.exists(common_path):
+    with open(common_path, "r", encoding="utf-8") as f:
+        for line in f:
+            m = export_re.match(line.strip())
+            if m:
+                key, val = m.group(1), m.group(2)
+                if key in ("EDITOR", "VISUAL", "GIT_SSH_COMMAND"):
+                    continue
+                managed_env[key] = str(val)
+
 data = {}
 if os.path.exists(settings_path):
     try:
         with open(settings_path, "r", encoding="utf-8") as f:
             loaded = json.load(f)
         if not isinstance(loaded, dict):
-            sys.stderr.write(f"[dotfiles] warning: {settings_path} is not a JSON object; skipping pre-tool-guard hook registration\n")
-            sys.exit(0)
+            sys.stderr.write(f"[dotfiles] warning: {settings_path} is not a JSON object; skipping Claude settings reconciliation\n")
+            sys.exit(2)
         data = loaded
     except Exception as exc:
-        sys.stderr.write(f"[dotfiles] warning: could not parse {settings_path} ({exc}); skipping pre-tool-guard hook registration\n")
-        sys.exit(0)
+        sys.stderr.write(f"[dotfiles] warning: could not parse {settings_path} ({exc}); skipping Claude settings reconciliation\n")
+        sys.exit(2)
 
-hooks = data.setdefault("hooks", {})
-if not isinstance(hooks, dict):
-    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks' is not a JSON object; skipping pre-tool-guard hook registration\n")
-    sys.exit(0)
-pre_list = hooks.setdefault("PreToolUse", [])
-if not isinstance(pre_list, list):
-    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse' is not a JSON list; skipping pre-tool-guard hook registration\n")
-    sys.exit(0)
+# Validate both hooks and env structures BEFORE mutating or writing anything.
+hooks = data.get("hooks")
+if hooks is not None and not isinstance(hooks, dict):
+    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks' is not a JSON object; skipping Claude settings reconciliation\n")
+    sys.exit(2)
+pre_list = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+if pre_list is not None and not isinstance(pre_list, list):
+    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse' is not a JSON list; skipping Claude settings reconciliation\n")
+    sys.exit(2)
+env_obj = data.get("env")
+if env_obj is not None and not isinstance(env_obj, dict):
+    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'env' is not a JSON object; skipping Claude settings reconciliation\n")
+    sys.exit(2)
 
 changed = False
+if hooks is None:
+    hooks = {}
+    data["hooks"] = hooks
+    changed = True
+if pre_list is None:
+    pre_list = []
+    hooks["PreToolUse"] = pre_list
+    changed = True
+
 found = False
 for entry in pre_list:
     if isinstance(entry, dict) and entry.get("matcher") == "Bash":
         for h in entry.get("hooks", []):
-            if isinstance(h, dict) and "pre-tool-guard.sh" in str(h.get("command", "")):
+            if isinstance(h, dict) and str(h.get("command", "")).strip() in legacy_cmds:
                 found = True
+                if h.get("command") != hook_cmd:
+                    h["command"] = hook_cmd
+                    changed = True
                 if h.get("onFailure") != "block":
                     h["onFailure"] = "block"
                     changed = True
@@ -93,6 +138,16 @@ if not found:
     })
     changed = True
 
+if managed_env:
+    if env_obj is None:
+        env_obj = {}
+        data["env"] = env_obj
+        changed = True
+    for key, val in managed_env.items():
+        if env_obj.get(key) != val:
+            env_obj[key] = val
+            changed = True
+
 if changed:
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
     with open(settings_path, "w", encoding="utf-8") as f:
@@ -101,29 +156,586 @@ if changed:
 PY
 }
 
+ensure_gemini_pre_tool_guard_registered() {
+  local settings="$HOME/.gemini/settings.json"
+  local hook_path="$HOME/.gemini/hooks/pre-tool-guard.sh"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipping Gemini hook registration at $settings"
+    return 2
+  fi
+
+  python3 - "$settings" "$hook_path" <<'PY'
+import json, os, shlex, sys
+
+settings_path, hook_path = sys.argv[1], sys.argv[2]
+hook_cmd = f"{shlex.quote(hook_path)} --harness gemini"
+legacy_cmds = {
+    hook_cmd,
+    shlex.quote(hook_path),
+    f"'{hook_path}'",
+    f"'{hook_path}' --harness gemini",
+    hook_path,
+}
+
+data = {}
+if os.path.exists(settings_path):
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            sys.stderr.write(f"[dotfiles] warning: {settings_path} is not a JSON object; skipping Gemini pre-tool-guard hook registration\n")
+            sys.exit(2)
+        data = loaded
+    except Exception as exc:
+        sys.stderr.write(f"[dotfiles] warning: could not parse {settings_path} ({exc}); skipping Gemini pre-tool-guard hook registration\n")
+        sys.exit(2)
+
+hooks = data.get("hooks")
+if hooks is not None and not isinstance(hooks, dict):
+    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks' is not a JSON object; skipping Gemini pre-tool-guard hook registration\n")
+    sys.exit(2)
+before_list = hooks.get("BeforeTool") if isinstance(hooks, dict) else None
+if before_list is not None and not isinstance(before_list, list):
+    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.BeforeTool' is not a JSON list; skipping Gemini pre-tool-guard hook registration\n")
+    sys.exit(2)
+
+changed = False
+if hooks is None:
+    hooks = {}
+    data["hooks"] = hooks
+    changed = True
+if before_list is None:
+    before_list = []
+    hooks["BeforeTool"] = before_list
+    changed = True
+
+# Gemini CLI hook timeouts are in milliseconds (10000 ms = 10s).
+GEMINI_TIMEOUT_MS = 10000
+found = False
+for entry in before_list:
+    if isinstance(entry, dict) and entry.get("matcher") == "run_shell_command":
+        for h in entry.get("hooks", []):
+            if isinstance(h, dict) and str(h.get("command", "")).strip() in legacy_cmds:
+                found = True
+                if h.get("command") != hook_cmd:
+                    h["command"] = hook_cmd
+                    changed = True
+                cur_to = h.get("timeout")
+                if not isinstance(cur_to, int) or isinstance(cur_to, bool) or cur_to < 1000:
+                    h["timeout"] = GEMINI_TIMEOUT_MS
+                    changed = True
+
+if not found:
+    before_list.append({
+        "matcher": "run_shell_command",
+        "hooks": [
+            {
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": GEMINI_TIMEOUT_MS,
+            }
+        ],
+    })
+    changed = True
+
+if changed:
+    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+    with open(settings_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+PY
+}
+
+ensure_codex_pre_tool_guard_registered() {
+  local hooks_path="$HOME/.codex/hooks.json"
+  local hook_path="$HOME/.codex/hooks/pre-tool-guard.sh"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipping Codex hook registration at $hooks_path"
+    return 2
+  fi
+
+  python3 - "$hooks_path" "$hook_path" <<'PY'
+import json, os, shlex, sys
+
+hooks_path, hook_path = sys.argv[1], sys.argv[2]
+hook_cmd = f"{shlex.quote(hook_path)} --harness codex"
+managed_cmds = {
+    hook_cmd,
+    f"'{hook_path}' --harness codex",
+}
+
+data = {}
+if os.path.exists(hooks_path):
+    try:
+        with open(hooks_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} is not a JSON object; skipping Codex pre-tool-guard hook registration\n")
+            sys.exit(2)
+        data = loaded
+    except Exception as exc:
+        sys.stderr.write(f"[dotfiles] warning: could not parse {hooks_path} ({exc}); skipping Codex pre-tool-guard hook registration\n")
+        sys.exit(2)
+
+hooks = data.get("hooks")
+if hooks is not None and not isinstance(hooks, dict):
+    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks' is not a JSON object; skipping Codex pre-tool-guard hook registration\n")
+    sys.exit(2)
+pre_list = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+if pre_list is not None and not isinstance(pre_list, list):
+    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.PreToolUse' is not a JSON list; skipping Codex pre-tool-guard hook registration\n")
+    sys.exit(2)
+
+changed = False
+if hooks is None:
+    hooks = {}
+    data["hooks"] = hooks
+    changed = True
+if pre_list is None:
+    pre_list = []
+    hooks["PreToolUse"] = pre_list
+    changed = True
+
+found = False
+for entry in pre_list:
+    if isinstance(entry, dict) and entry.get("matcher") == "Bash":
+        for h in entry.get("hooks", []):
+            if isinstance(h, dict) and str(h.get("command", "")).strip() in managed_cmds:
+                found = True
+                if h.get("command") != hook_cmd:
+                    h["command"] = hook_cmd
+                    changed = True
+                if "timeout" not in h:
+                    h["timeout"] = 10
+                    changed = True
+
+if not found:
+    # Append strictly as a trailing group so existing positional [hooks.state] indices never shift.
+    pre_list.append({
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": 10,
+            }
+        ],
+    })
+    changed = True
+
+if changed:
+    os.makedirs(os.path.dirname(hooks_path), exist_ok=True)
+    with open(hooks_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+PY
+}
+
+ensure_codex_agent_env_configured() {
+  local config_path="$HOME/.codex/config.toml"
+  local common_env="$DOTFILES_ROOT/ai/shared/agent-env-common.sh"
+  local editors_env="$DOTFILES_ROOT/ai/shared/agent-env-editors.sh"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipping Codex env reconciliation at $config_path"
+    return 2
+  fi
+  if [[ ! -f "$common_env" ]]; then
+    return 0
+  fi
+
+  python3 - "$config_path" "$common_env" "$editors_env" <<'PY'
+import copy, json, os, re, sys
+
+config_path, common_path, editors_path = sys.argv[1], sys.argv[2], sys.argv[3]
+export_re = re.compile(r"^export\s+([A-Z0-9_]+)='([^']*)'\s*$")
+managed_env = {}
+for path in (common_path, editors_path):
+    if not os.path.exists(path):
+        continue
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            m = export_re.match(line.strip())
+            if m:
+                key, val = m.group(1), m.group(2)
+                if key == "GIT_SSH_COMMAND":
+                    continue
+                managed_env[key] = val
+
+original = ""
+if os.path.exists(config_path):
+    with open(config_path, "r", encoding="utf-8", newline="") as f:
+        original = f.read()
+
+# Absent or whitespace-only file can be created cleanly without tomllib (supports Python < 3.11 on fresh macOS).
+if not original.strip():
+    nl = "\r\n" if "\r\n" in original else "\n"
+    add_lines = [f"{k} = {json.dumps(v)}{nl}" for k, v in managed_env.items()]
+    updated = f"[shell_environment_policy.set]{nl}" + "".join(add_lines)
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    with open(config_path, "w", encoding="utf-8", newline="") as f:
+        f.write(updated)
+    sys.exit(0)
+
+try:
+    import tomllib
+except ImportError:
+    sys.stderr.write("[dotfiles] warning: python3 tomllib unavailable (Python < 3.11); skipping Codex config.toml env reconciliation\n")
+    sys.exit(2)
+
+try:
+    parsed = tomllib.loads(original)
+except Exception as exc:
+    sys.stderr.write(f"[dotfiles] warning: could not parse {config_path} ({exc}); skipping Codex env reconciliation\n")
+    sys.exit(2)
+
+policy = parsed.get("shell_environment_policy")
+if policy is not None and not isinstance(policy, dict):
+    sys.stderr.write(f"[dotfiles] warning: {config_path} 'shell_environment_policy' is not a table; skipping Codex env reconciliation\n")
+    sys.exit(2)
+existing_set = policy.get("set") if isinstance(policy, dict) else None
+if existing_set is not None and not isinstance(existing_set, dict):
+    sys.stderr.write(f"[dotfiles] warning: {config_path} 'shell_environment_policy.set' is not a table; skipping Codex env reconciliation\n")
+    sys.exit(2)
+existing_set = dict(existing_set) if isinstance(existing_set, dict) else {}
+
+to_update = {k: v for k, v in managed_env.items() if k in existing_set and existing_set[k] != v}
+to_add = [(k, v) for k, v in managed_env.items() if k not in existing_set]
+if not to_update and not to_add:
+    sys.exit(0)
+
+nl = "\r\n" if "\r\n" in original else "\n"
+
+def scan_toml_lines_outside_multiline(raw_lines):
+    """Yield (idx, line, in_multiline_delim_at_start) tracking TOML multiline strings."""
+    in_ml = None  # '"""' or "'''"
+    for idx, line in enumerate(raw_lines):
+        yield idx, line, in_ml
+        i = 0
+        n = len(line)
+        in_sq = False
+        in_dq = False
+        esc = False
+        while i < n:
+            if in_ml is not None:
+                if in_ml == '"""' and line[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if line[i : i + 3] == in_ml:
+                    # TOML allows 3..5 consecutive quotes to close a multiline string.
+                    qch = in_ml[0]
+                    run_end = i + 3
+                    while run_end < n and run_end - i < 5 and line[run_end] == qch:
+                        run_end += 1
+                    in_ml = None
+                    i = run_end
+                    continue
+                i += 1
+                continue
+            ch = line[i]
+            if in_dq:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if ch == "#":
+                break
+            if line[i : i + 3] in ('"""', "'''"):
+                in_ml = line[i : i + 3]
+                i += 3
+                continue
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            i += 1
+
+def parse_toml_key_assignment(stripped_nl):
+    """Parse a top-level single-key assignment line, decoding basic/literal quoted keys."""
+    n = len(stripped_nl)
+    i = 0
+    while i < n and stripped_nl[i] in (" ", "\t"):
+        i += 1
+    indent = stripped_nl[:i]
+    if i >= n or stripped_nl[i] in ("#", "["):
+        return None
+    if stripped_nl[i] == '"':
+        j = i + 1
+        esc = False
+        while j < n:
+            c = stripped_nl[j]
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                break
+            j += 1
+        if j >= n or stripped_nl[j] != '"':
+            return None
+        raw_key = stripped_nl[i : j + 1]
+        try:
+            decoded_key = next(iter(tomllib.loads(f"{raw_key} = 1").keys()))
+        except Exception:
+            return None
+        pos = j + 1
+    elif stripped_nl[i] == "'":
+        j = stripped_nl.find("'", i + 1)
+        if j < 0:
+            return None
+        raw_key = stripped_nl[i : j + 1]
+        decoded_key = stripped_nl[i + 1 : j]
+        pos = j + 1
+    else:
+        j = i
+        while j < n and (stripped_nl[j].isalnum() or stripped_nl[j] in ("_", "-")):
+            j += 1
+        if j == i:
+            return None
+        raw_key = stripped_nl[i:j]
+        decoded_key = raw_key
+        pos = j
+    while pos < n and stripped_nl[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or stripped_nl[pos] != "=":
+        return None
+    pos += 1
+    while pos < n and stripped_nl[pos] in (" ", "\t"):
+        pos += 1
+    return indent, raw_key, decoded_key, pos
+
+def extract_trailing_toml_comment(line_no_nl, start_pos, start_in_ml):
+    """Return any trailing `# ...` comment (with one leading space) after the value on `line_no_nl`."""
+    in_ml = start_in_ml
+    in_dq = False
+    in_sq = False
+    esc = False
+    i = start_pos
+    n = len(line_no_nl)
+    while i < n:
+        if in_ml is not None:
+            if in_ml == '"""' and line_no_nl[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if line_no_nl[i : i + 3] == in_ml:
+                qch = in_ml[0]
+                run_end = i + 3
+                while run_end < n and run_end - i < 5 and line_no_nl[run_end] == qch:
+                    run_end += 1
+                in_ml = None
+                i = run_end
+                continue
+            i += 1
+            continue
+        ch = line_no_nl[i]
+        if in_dq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "#":
+            return " " + line_no_nl[i:]
+        if line_no_nl[i : i + 3] in ('"""', "'''"):
+            in_ml = line_no_nl[i : i + 3]
+            i += 3
+            continue
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        i += 1
+    return ""
+
+section_re = re.compile(r"^\s*\[shell_environment_policy\.set\]\s*(?:#.*)?$")
+any_table_re = re.compile(r"^\s*\[")
+
+raw_lines = original.splitlines(keepends=True)
+line_states = list(scan_toml_lines_outside_multiline(raw_lines))
+header_idx = None
+section_end = None
+for idx, line, in_ml in line_states:
+    if in_ml is not None:
+        continue
+    stripped_nl = line.rstrip("\r\n")
+    if header_idx is None:
+        if section_re.match(stripped_nl):
+            header_idx = idx
+    else:
+        if any_table_re.match(stripped_nl):
+            section_end = idx
+            break
+
+if header_idx is not None:
+    if section_end is None:
+        section_end = len(raw_lines)
+    new_lines = []
+    updated_keys = set()
+    new_lines.extend(raw_lines[: header_idx + 1])
+    idx = header_idx + 1
+    while idx < section_end:
+        _i, cur_line, in_ml = line_states[idx]
+        if in_ml is not None:
+            new_lines.append(cur_line)
+            idx += 1
+            continue
+        stripped_nl = cur_line.rstrip("\r\n")
+        line_nl = cur_line[len(stripped_nl):] or nl
+        parsed_key = parse_toml_key_assignment(stripped_nl)
+        k = parsed_key[2] if parsed_key else None
+        if parsed_key and k in to_update:
+            indent, _raw_key, _decoded, val_start = parsed_key
+            # Consume full value span when line `idx` opens a multiline string.
+            end_idx = idx
+            while end_idx + 1 < section_end and line_states[end_idx + 1][2] is not None:
+                end_idx += 1
+            end_stripped = raw_lines[end_idx].rstrip("\r\n")
+            end_nl = raw_lines[end_idx][len(end_stripped):] or line_nl
+            comment_suffix = extract_trailing_toml_comment(
+                end_stripped,
+                val_start if end_idx == idx else 0,
+                None if end_idx == idx else line_states[end_idx][2],
+            )
+            new_lines.append(f"{indent}{k} = {json.dumps(to_update[k])}{comment_suffix}{end_nl}")
+            updated_keys.add(k)
+            idx = end_idx + 1
+            continue
+        new_lines.append(cur_line)
+        idx += 1
+    remaining_updates = [(k, v) for k, v in to_update.items() if k not in updated_keys]
+    if remaining_updates:
+        sys.stderr.write(f"[dotfiles] warning: could not locate inline key(s) {[k for k, _ in remaining_updates]} in {config_path}; skipping Codex env reconciliation\n")
+        sys.exit(2)
+    add_lines = [f"{k} = {json.dumps(v)}{nl}" for k, v in to_add]
+    insert_idx = len(new_lines)
+    while insert_idx > header_idx + 1 and new_lines[insert_idx - 1].strip() == "":
+        insert_idx -= 1
+    if add_lines:
+        if insert_idx > 0 and not new_lines[insert_idx - 1].endswith(("\n", "\r")):
+            new_lines[insert_idx - 1] += nl
+        new_lines = new_lines[:insert_idx] + add_lines + new_lines[insert_idx:]
+    new_lines.extend(raw_lines[section_end:])
+    updated = "".join(new_lines)
+else:
+    if to_update:
+        sys.stderr.write(f"[dotfiles] warning: [shell_environment_policy.set] defined via inline table in {config_path}; skipping Codex env reconciliation\n")
+        sys.exit(2)
+    add_lines = [f"{k} = {json.dumps(v)}{nl}" for k, v in to_add]
+    prefix = original
+    if prefix and not prefix.endswith(("\n", "\r")):
+        prefix += nl
+    if prefix and not prefix.endswith(nl + nl):
+        prefix += nl
+    updated = prefix + f"[shell_environment_policy.set]{nl}" + "".join(add_lines)
+
+# Semantic verification: new TOML must parse cleanly and change ONLY shell_environment_policy.set managed keys.
+try:
+    new_parsed = tomllib.loads(updated)
+except Exception as exc:
+    sys.stderr.write(f"[dotfiles] warning: refusing to write invalid TOML to {config_path} ({exc})\n")
+    sys.exit(2)
+
+expected_parsed = copy.deepcopy(parsed)
+expected_policy = expected_parsed.setdefault("shell_environment_policy", {})
+expected_set = expected_policy.setdefault("set", {})
+for k, v in managed_env.items():
+    expected_set[k] = v
+
+if new_parsed != expected_parsed:
+    sys.stderr.write(f"[dotfiles] warning: semantic TOML verification failed for {config_path}; refusing to write\n")
+    sys.exit(2)
+
+os.makedirs(os.path.dirname(config_path), exist_ok=True)
+with open(config_path, "w", encoding="utf-8", newline="") as f:
+    f.write(updated)
+PY
+}
+
 install_ai_links() {
   local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
   local name
   local instructions
+  local reconcile_status=0
+  local claude_ok=0
+  local codex_ok=0
+  local gemini_ok=0
 
   for name in claude codex grok gemini; do
-    ensure_ai_directory "$name"
+    if ! ensure_ai_directory "$name"; then
+      reconcile_status=1
+      continue
+    fi
     case "$name" in
-      claude) instructions=CLAUDE.md ;;
-      gemini) instructions=GEMINI.md ;;
+      claude) claude_ok=1; instructions=CLAUDE.md ;;
+      codex) codex_ok=1; instructions=AGENTS.md ;;
+      gemini) gemini_ok=1; instructions=GEMINI.md ;;
       *) instructions=AGENTS.md ;;
     esac
-    ensure_symlink "$DOTFILES_ROOT/ai/shared/AGENTS.md" "$HOME/.$name/$instructions"
+    ensure_symlink "$DOTFILES_ROOT/ai/shared/AGENTS.md" "$HOME/.$name/$instructions" || reconcile_status=1
   done
-  ensure_symlink "$DOTFILES_ROOT/ai/shared/cua-driver-prefs.md" "$config_home/ai/cua-driver-prefs.md"
-  ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude/hooks/pre-tool-guard.sh"
-  ensure_claude_pre_tool_guard_registered
+  ensure_symlink "$DOTFILES_ROOT/ai/shared/cua-driver-prefs.md" "$config_home/ai/cua-driver-prefs.md" || reconcile_status=1
+
+  if [[ "$claude_ok" -eq 1 ]]; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude/hooks/pre-tool-guard.sh"; then
+      ensure_claude_settings_reconciled "$HOME/.claude" || reconcile_status=1
+    else
+      reconcile_status=1
+    fi
+  fi
+
+  if [[ -d "$HOME/.claude-gamma" ]]; then
+    if [[ "$claude_ok" -eq 0 && "$HOME/.claude-gamma" -ef "$HOME/.claude" ]]; then
+      reconcile_status=1
+    elif ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude-gamma/hooks/pre-tool-guard.sh"; then
+      ensure_claude_settings_reconciled "$HOME/.claude-gamma" || reconcile_status=1
+    else
+      reconcile_status=1
+    fi
+  fi
+
+  if [[ "$gemini_ok" -eq 1 ]]; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.gemini/hooks/pre-tool-guard.sh"; then
+      ensure_gemini_pre_tool_guard_registered || reconcile_status=1
+    else
+      reconcile_status=1
+    fi
+  fi
+
+  if [[ "$codex_ok" -eq 1 ]]; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.codex/hooks/pre-tool-guard.sh"; then
+      ensure_codex_pre_tool_guard_registered || reconcile_status=1
+    else
+      reconcile_status=1
+    fi
+    ensure_codex_agent_env_configured || reconcile_status=1
+  fi
+  return "$reconcile_status"
 }
 
 install_dotfiles() {
   local template
   local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
   local -a templates
+  local status=0
 
   templates=(
     ackrc gemrc gitconfig gitignore_global railsrc zlogin zpreztorc zprofile
@@ -132,19 +744,23 @@ install_dotfiles() {
 
   for name in "${templates[@]}"; do
     template="$DOTFILES_ROOT/templates/$name"
-    ensure_symlink "$template" "$HOME/.$name"
+    ensure_symlink "$template" "$HOME/.$name" || status=1
   done
 
-  ensure_private_directory "$HOME/.ssh"
-  ensure_private_directory "$HOME/.gnupg"
-  ensure_symlink "$DOTFILES_ROOT/templates/ssh/config" "$HOME/.ssh/config"
-  ensure_symlink "$DOTFILES_ROOT/templates/gnupg/gpg-agent.conf" "$HOME/.gnupg/gpg-agent.conf"
-  ensure_symlink "$DOTFILES_ROOT/config/nvim" "$config_home/nvim"
-  install_ai_links
+  ensure_private_directory "$HOME/.ssh" || status=1
+  ensure_private_directory "$HOME/.gnupg" || status=1
+  ensure_symlink "$DOTFILES_ROOT/templates/ssh/config" "$HOME/.ssh/config" || status=1
+  ensure_symlink "$DOTFILES_ROOT/templates/gnupg/gpg-agent.conf" "$HOME/.gnupg/gpg-agent.conf" || status=1
+  ensure_symlink "$DOTFILES_ROOT/config/nvim" "$config_home/nvim" || status=1
+  install_ai_links || status=1
 
-  copy_if_missing "$DOTFILES_ROOT/zsh/custom.example" "$HOME/.zsh_custom"
+  copy_if_missing "$DOTFILES_ROOT/zsh/custom.example" "$HOME/.zsh_custom" || status=1
   if [[ ! -e "$HOME/.zsh_pre_custom" && ! -L "$HOME/.zsh_pre_custom" ]]; then
-    touch "$HOME/.zsh_pre_custom"
-    log "Created $HOME/.zsh_pre_custom"
+    if touch "$HOME/.zsh_pre_custom"; then
+      log "Created $HOME/.zsh_pre_custom"
+    else
+      status=1
+    fi
   fi
+  return "$status"
 }

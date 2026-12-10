@@ -1,4 +1,18 @@
-#!/usr/bin/env python3
+#!/bin/sh
+""":"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 "$0" "$@"
+fi
+if [ -z "${PRE_TOOL_GUARD_NO_PYTHON_FALLBACK:-}" ]; then
+  for _py in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    if [ -x "$_py" ]; then
+      exec "$_py" "$0" "$@"
+    fi
+  done
+fi
+printf 'pre-tool-guard: python3 not found; blocking command fail-closed.\n' >&2
+exit 2
+"""
 import json
 import os
 import re
@@ -6,6 +20,10 @@ import shlex
 import subprocess
 import sys
 
+ACTIVE_HARNESS = None
+VALID_HARNESSES = {"claude", "codex", "gemini"}
+DURATION_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)[smhd]?$")
+NON_INTERACTIVE_EDITORS = {"false", "true", ":", "/usr/bin/false", "/bin/false", "/usr/bin/true", "/bin/true"}
 INTERACTIVE_MODES = {"default", "acceptEdits", "plan", "auto"}
 
 ALWAYS_DATA_COMMANDS = {
@@ -30,7 +48,18 @@ ALLOWED_RULE_KEYS = {
 ALLOWED_WRAPPER_KEYS = {"wrapper", "commands"}
 
 
-def emit(decision, reason):
+def emit(decision, reason, harness=None):
+    eff = harness or ACTIVE_HARNESS or "claude"
+    if eff == "gemini":
+        out = {
+            "decision": "deny",
+            "reason": reason,
+            "systemMessage": reason,
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.exit(0)
+    if eff == "codex" and decision == "ask":
+        decision = "deny"
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -40,6 +69,22 @@ def emit(decision, reason):
     }
     sys.stdout.write(json.dumps(out) + "\n")
     sys.exit(0)
+
+
+def emit_allow(harness=None):
+    eff = harness or ACTIVE_HARNESS or "claude"
+    if eff == "gemini":
+        sys.stdout.write('{"decision": "allow"}\n')
+    sys.exit(0)
+
+
+def is_positive_duration(val):
+    if not val or not DURATION_RE.match(val):
+        return False
+    try:
+        return float(val.rstrip("smhd")) > 0.0
+    except ValueError:
+        return False
 
 
 def find_git_root(path):
@@ -682,12 +727,15 @@ def split_top_level(cmd):
             # to that group/subshell as well so pipeline/background scope holds.
             if items and items[-1][0] in ("group", "subshell") and items[-1][3] is None:
                 items[-1][3] = next_op
-            items.append(["cmd", s, prev_op, next_op])
-            prev_op = next_op
+                items.append(["cmd", s, "compound_redir", next_op])
+                prev_op = next_op
+            else:
+                items.append(["cmd", s, prev_op, next_op])
+                prev_op = next_op
         else:
             # In Bash, newlines immediately after `|`, `&&`, or `||` continue
             # the pending operator rather than acting as a new list separator.
-            if next_op == "\n" and prev_op in ("|", "&&", "||") and (not items or items[-1][3] is not None):
+            if next_op == "\n" and prev_op in ("|", "|&", "&&", "||") and (not items or items[-1][3] is not None):
                 return
             if items and items[-1][3] is None:
                 items[-1][3] = next_op
@@ -928,6 +976,9 @@ def split_top_level(cmd):
             if ch == "|":
                 if i + 1 < n and cmd[i + 1] == "|":
                     flush("||")
+                    i += 2
+                elif i + 1 < n and cmd[i + 1] == "&":
+                    flush("|&")
                     i += 2
                 else:
                     flush("|")
@@ -1207,23 +1258,63 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None):
                 break
             continue
 
-        if base == "timeout":
+        if base in ("timeout", "gtimeout"):
             wrappers.add("timeout")
             idx += 1
+            kill_after_val = None
+            signal_val = None
+            duration_val = None
+            has_foreground = False
+            after_double_dash = False
             while idx < n:
                 t = tokens[idx]
-                if t == "--":
-                    idx += 1
-                    break
-                if t in ("-k", "-s", "--kill-after", "--signal"):
-                    idx += 2
-                    continue
-                if t.startswith("-"):
+                if not after_double_dash and t == "--":
+                    after_double_dash = True
                     idx += 1
                     continue
-                # First positional argument to timeout is duration
+                if not after_double_dash:
+                    if t == "--foreground":
+                        has_foreground = True
+                        idx += 1
+                        continue
+                    if t in ("-k", "--kill-after") and idx + 1 < n:
+                        kill_after_val = tokens[idx + 1]
+                        idx += 2
+                        continue
+                    if t.startswith("--kill-after="):
+                        kill_after_val = t.split("=", 1)[1]
+                        idx += 1
+                        continue
+                    if t.startswith("-k") and len(t) > 2:
+                        kill_after_val = t[2:]
+                        idx += 1
+                        continue
+                    if t in ("-s", "--signal") and idx + 1 < n:
+                        signal_val = tokens[idx + 1]
+                        idx += 2
+                        continue
+                    if t.startswith("--signal="):
+                        signal_val = t.split("=", 1)[1]
+                        idx += 1
+                        continue
+                    if t.startswith("-s") and len(t) > 2:
+                        signal_val = t[2:]
+                        idx += 1
+                        continue
+                    if t.startswith("-"):
+                        idx += 1
+                        continue
+                # First positional argument to timeout/gtimeout is duration
+                duration_val = t
                 idx += 1
                 break
+            kill_sig_ok = (signal_val or "").upper() in ("KILL", "SIGKILL", "9")
+            if not has_foreground and is_positive_duration(duration_val):
+                if kill_sig_ok:
+                    wrappers.add("timeout_kill")
+                    wrappers.add("timeout_kill_group")
+                elif is_positive_duration(kill_after_val):
+                    wrappers.add("timeout_kill")
             continue
 
         if base == "nice":
@@ -1496,6 +1587,11 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
     effective_stdin = list(attached_heredocs or []) or list(stdin_heredocs or [])
 
     if base in SHELL_BINARIES:
+        # For shell wrappers that can spawn descendants, GNU `timeout -k` exits early if the wrapper
+        # dies on SIGTERM before grace elapses; only `-s KILL` (`timeout_kill_group`) survives into child shells.
+        shell_wrappers = {w for w in wrappers if w != "timeout_kill"}
+        if "timeout_kill_group" in shell_wrappers:
+            shell_wrappers.add("timeout_kill")
         i = 1
         found_c = False
         has_script_file = False
@@ -1513,7 +1609,7 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
             if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
                 found_c = True
                 if i + 1 < len(tokens):
-                    results.append((tokens[i + 1], cwd, wrappers, None, effective_stdin))
+                    results.append((tokens[i + 1], cwd, shell_wrappers, None, effective_stdin))
                 break
             if t == "-s" or (t.startswith("-") and not t.startswith("--") and "s" in t[1:]):
                 reads_stdin_flag = True
@@ -1530,8 +1626,8 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
                 entry = heredoc_map.get(tok)
                 body = entry["body"] if isinstance(entry, dict) else (entry or "")
                 if body.strip():
-                    results.append((body, cwd, wrappers, None, None))
-        if not found_c and not has_script_file and not effective_stdin and prev_op == "|":
+                    results.append((body, cwd, shell_wrappers, None, None))
+        if not found_c and not has_script_file and not effective_stdin and prev_op in ("|", "|&"):
             # Piped input into sh/bash/zsh cannot be safely inspected in a guarded repo
             if load_policy(find_git_root(cwd), {}):
                 results.append(
@@ -1540,7 +1636,10 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
         return results
 
     if base == "eval" and len(tokens) > 1:
-        results.append((" ".join(tokens[1:]), cwd, wrappers, None, effective_stdin))
+        eval_wrappers = {w for w in wrappers if w != "timeout_kill"}
+        if "timeout_kill_group" in eval_wrappers:
+            eval_wrappers.add("timeout_kill")
+        results.append((" ".join(tokens[1:]), cwd, eval_wrappers, None, effective_stdin))
         return results
 
     if base in ("source", ".") and effective_stdin and heredoc_map:
@@ -1581,28 +1680,49 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
             i = 0
             pos = []
             sess_cwd = cwd
+            detached = False
+            tmux_val_opts = ("-s", "-n", "-t", "-c", "-x", "-y", "-e", "-F", "-f")
             while i < len(rest):
                 t = rest[i]
-                if t in ("-s", "-n", "-t", "-c", "-x", "-y", "-e", "-F") and i + 1 < len(rest):
-                    if t == "-c":
-                        resolved = resolve_dir_arg(sess_cwd, rest[i + 1])
-                        if not resolved:
-                            results.append((None, None, None, "Cannot resolve `-c` directory for `tmux new-session`."))
-                            return results
-                        sess_cwd = resolved
-                    i += 2
+                if t == "--":
+                    pos.extend(rest[i + 1 :])
+                    break
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    consumed_next = False
+                    for idx_o, ch_o in enumerate(t[1:]):
+                        if ch_o == "d":
+                            detached = True
+                        if f"-{ch_o}" in tmux_val_opts:
+                            attached_val = t[idx_o + 2 :]
+                            if attached_val:
+                                opt_val = attached_val
+                            elif i + 1 < len(rest):
+                                opt_val = rest[i + 1]
+                                consumed_next = True
+                            else:
+                                opt_val = None
+                            if ch_o == "c" and opt_val is not None:
+                                resolved = resolve_dir_arg(sess_cwd, opt_val)
+                                if not resolved:
+                                    results.append((None, None, None, "Cannot resolve `-c` directory for `tmux new-session`.", None, False))
+                                    return results
+                                sess_cwd = resolved
+                            break
+                    i += 2 if consumed_next else 1
                     continue
-                if t.startswith("-"):
+                if t.startswith("--"):
                     i += 1
                     continue
-                pos.append(t)
-                i += 1
+                # Stop parsing tmux options at the first shell-command argument so command flags stay intact!
+                pos.extend(rest[i:])
+                break
             if pos:
-                results.append((" ".join(pos), sess_cwd, wrappers, None))
+                # Only detached (`-d`) tmux sessions detach from tool stdio; attached sessions stay foreground.
+                results.append((" ".join(pos), sess_cwd, wrappers, None, None, not detached))
         elif sub == "send-keys":
             target, lines, err = split_tmux_send_keys(rest)
             if err:
-                results.append((None, None, None, err))
+                results.append((None, None, None, err, None, False))
                 return results
             if lines:
                 pane_cwd = resolve_tmux_pane_cwd(target, server_opts)
@@ -1612,12 +1732,723 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
                         None,
                         None,
                         f"Cannot resolve target tmux pane working directory for `tmux send-keys` (target={target or 'current'}); refusing fail-closed.",
+                        None,
+                        False,
                     ))
                 else:
                     # Join submitted lines with `\n` so sequential `cd` / `pushd`
                     # commands across tmux submissions propagate cwd forward.
-                    results.append(("\n".join(lines), pane_cwd, set(), None))
+                    results.append(("\n".join(lines), pane_cwd, set(), None, None, False))
     return results
+
+
+def scan_stdio_redirections(segment, initial_stdout="tool", initial_stderr="tool"):
+    """
+    Quote-aware, left-to-right shell file-descriptor tracker across stdout, stderr, and any
+    duplicated fds (e.g. `3>&1`). Resolves `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, and
+    `/proc/self/fd/N` aliases against live fd states.
+    Returns (stdout_state, stderr_state, fds_dict) where states are 'tool' | 'pipe' | 'tty' | 'file' | 'closed'.
+    """
+    s = strip_unquoted_comment(segment)
+    n = len(s)
+    i = 0
+    in_sq = False
+    in_dq = False
+    in_ansic = False
+    esc = False
+    fds = {0: "stdin", 1: initial_stdout, 2: initial_stderr}
+    latest_named = {}
+    named_seq = 0
+
+    def read_target(pos):
+        while pos < n and s[pos] in (" ", "\t"):
+            pos += 1
+        t_sq = False
+        t_dq = False
+        t_esc = False
+        chars = []
+        while pos < n:
+            c = s[pos]
+            if t_esc:
+                chars.append(c)
+                t_esc = False
+                pos += 1
+                continue
+            if c == "\\" and not t_sq:
+                t_esc = True
+                pos += 1
+                continue
+            if c == "'" and not t_dq:
+                t_sq = not t_sq
+                pos += 1
+                continue
+            if c == '"' and not t_sq:
+                t_dq = not t_dq
+                pos += 1
+                continue
+            if not t_sq and not t_dq and c in (" ", "\t", ";", "&", "|", "<", ">", "(", ")", "\n"):
+                break
+            chars.append(c)
+            pos += 1
+        return "".join(chars), pos
+
+    def resolve_target(target):
+        if not target:
+            return "tool"
+        if target in ("/dev/tty", "/dev/console"):
+            return "tty"
+        if target in ("/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"):
+            return fds.get(1, "tool")
+        if target in ("/dev/stderr", "/dev/fd/2", "/proc/self/fd/2"):
+            return fds.get(2, "tool")
+        m_fd = re.match(r"^/(?:dev|proc/self)/fd/([0-9]+)$", target)
+        if m_fd:
+            return fds.get(int(m_fd.group(1)), "tool")
+        return "file"
+
+    def apply_dup(dst_fd, target):
+        if target == "-":
+            fds[dst_fd] = "closed"
+        elif target.isdigit():
+            fds[dst_fd] = fds.get(int(target), "tool")
+        else:
+            fds[dst_fd] = "tool"
+
+    while i < n:
+        ch = s[i]
+        if in_ansic:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_ansic = False
+            i += 1
+            continue
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "$" and i + 1 < n and s[i + 1] == "'":
+            in_ansic = True
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            # `&>` / `&>>` redirects both stdout and stderr
+            if ch == "&" and i + 1 < n and s[i + 1] == ">":
+                j = i + 2
+                if j < n and s[j] in (">", "|"):
+                    j += 1
+                target, i = read_target(j)
+                dest = resolve_target(target)
+                fds[1] = dest
+                fds[2] = dest
+                continue
+            # Named-fd redirection `{var}>...` / `{var}<&...` / `{var}<>...` at token boundary.
+            # Each opening allocation creates a new fd (earlier ones survive reassignment);
+            # `{var}>&-` / `{var}<&-` closes only the latest allocation stored in `var`.
+            if ch == "{" and (i == 0 or s[i - 1] in (" ", "\t", ";", "(", "{", "|", "&")):
+                m_nfd = re.match(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}(<>|<&|>[>|&]?)", s[i:])
+                if m_nfd:
+                    var_name = m_nfd.group(1)
+                    op_n = m_nfd.group(2)
+                    j = i + len(m_nfd.group(0))
+                    if op_n in (">&", "<&"):
+                        target, i = read_target(j)
+                        if target == "-":
+                            prev_key = latest_named.get(var_name)
+                            if prev_key is not None:
+                                fds[prev_key] = "closed"
+                        else:
+                            named_seq += 1
+                            fd_key = f"named:{var_name}#{named_seq}"
+                            latest_named[var_name] = fd_key
+                            apply_dup(fd_key, target)
+                    else:
+                        target, i = read_target(j)
+                        named_seq += 1
+                        fd_key = f"named:{var_name}#{named_seq}"
+                        latest_named[var_name] = fd_key
+                        fds[fd_key] = resolve_target(target)
+                    continue
+            # Explicit numeric fd `<digits>>`, `<digits><&`, or `<digits><>` at token boundary
+            if ch.isdigit() and (i == 0 or s[i - 1] in (" ", "\t", ";", "(", "{", "|", "&")):
+                k = i
+                while k < n and s[k].isdigit():
+                    k += 1
+                if k < n and s[k] == ">":
+                    fd_num = int(s[i:k])
+                    j = k + 1
+                    if j < n and s[j] in (">", "|"):
+                        j += 1
+                    if j < n and s[j] == "&":
+                        target, i = read_target(j + 1)
+                        apply_dup(fd_num, target)
+                        continue
+                    target, i = read_target(j)
+                    fds[fd_num] = resolve_target(target)
+                    continue
+                if k + 1 < n and s[k] == "<" and s[k + 1] == "&":
+                    fd_num = int(s[i:k])
+                    target, i = read_target(k + 2)
+                    apply_dup(fd_num, target)
+                    continue
+                if k + 1 < n and s[k] == "<" and s[k + 1] == ">":
+                    fd_num = int(s[i:k])
+                    target, i = read_target(k + 2)
+                    fds[fd_num] = resolve_target(target)
+                    continue
+            # Bare `<>` opens fd 0 read-write (never stdout fd 1)
+            if ch == "<" and i + 1 < n and s[i + 1] == ">":
+                target, i = read_target(i + 2)
+                fds[0] = resolve_target(target)
+                continue
+            if ch == ">":
+                j = i + 1
+                if j < n and s[j] in (">", "|"):
+                    j += 1
+                if j < n and s[j] == "&":
+                    target, i = read_target(j + 1)
+                    if target == "-":
+                        fds[1] = "closed"
+                    elif target.isdigit():
+                        fds[1] = fds.get(int(target), "tool")
+                    elif target:
+                        dest = resolve_target(target)
+                        fds[1] = dest
+                        fds[2] = dest
+                    else:
+                        fds[1] = "tool"
+                    continue
+                target, i = read_target(j)
+                fds[1] = resolve_target(target)
+                continue
+        i += 1
+
+    return fds[1], fds[2], fds
+
+
+def _is_redirection_only(segment):
+    toks = tokenize(strip_unquoted_comment(segment))
+    if not toks:
+        return False
+    # If every token is a redirection operator or target, strip_shell_prefixes returns empty
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if re.match(r"^(?:\d*[<>]+&?-?|&>>?)$", t):
+            i += 2 if not t.endswith("-") else 1
+            continue
+        if re.match(r"^(?:\d*[<>]+&?\S+|&>>?\S+)$", t):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _has_positive_int(val):
+    return bool(val and val.isdigit() and int(val) > 0)
+
+
+def _nvim_has_all_window_exit(args):
+    all_quit_cmds = {"qa", "qa!", "qall", "qall!"}
+    i = 0
+    n = len(args)
+    while i < n:
+        t = args[i]
+        if t in ("+qa", "+qa!", "+qall", "+qall!"):
+            return True
+        if t.startswith("+"):
+            body = t[1:].strip()
+            parts = [p.strip() for p in re.split(r"[|\n]+", body) if p.strip()]
+            if parts and parts[-1] in all_quit_cmds:
+                return True
+        if t in ("-c", "--cmd") and i + 1 < n:
+            body = args[i + 1].strip()
+            parts = [p.strip() for p in re.split(r"[|\n]+", body) if p.strip()]
+            if parts and parts[-1] in all_quit_cmds:
+                return True
+            i += 2
+            continue
+        i += 1
+    return False
+
+
+def _git_parse_subcommand(tokens):
+    """Return (subcmd, subargs, inline_editor_override)."""
+    i = 1
+    n = len(tokens)
+    inline_editor = None
+    while i < n:
+        t = tokens[i]
+        if t == "-c" and i + 1 < n:
+            kv = tokens[i + 1]
+            if kv.lower().startswith("core.editor="):
+                inline_editor = kv.split("=", 1)[1].strip()
+            i += 2
+            continue
+        if t in ("-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env") and i + 1 < n:
+            i += 2
+            continue
+        if t.startswith("-"):
+            if t.lower().startswith("--config-env="):
+                pass
+            i += 1
+            continue
+        return t, tokens[i + 1 :], inline_editor
+    return None, [], inline_editor
+
+
+def _extract_positional_args(args, value_opts):
+    """Return positional arguments skipping options and their values, stopping option parsing at `--`."""
+    pos = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            pos.extend(args[i + 1 :])
+            break
+        if a in value_opts and i + 1 < n:
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a:
+            i += 1
+            continue
+        # Handle attached single-letter value options like `-ndefault` or `-fcompose.yml`
+        if a.startswith("-") and not a.startswith("--") and len(a) > 2 and a[:2] in value_opts:
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return pos
+
+
+def _has_flag_before_ddash(args, long_flags, short_chars, value_opts=(), bool_false_ok=False, opt_attached_opts=()):
+    """Check if any long flag or short-option character appears before `--`, skipping value-option operands."""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a in long_flags:
+            return True
+        matched_eq = False
+        for lf in long_flags:
+            if lf.startswith("--") and a.startswith(lf + "="):
+                val = a.split("=", 1)[1].strip().lower()
+                if bool_false_ok and val in ("false", "0", "no"):
+                    matched_eq = True
+                    break
+                return True
+        if matched_eq:
+            i += 1
+            continue
+        if a in value_opts and i + 1 < n:
+            i += 2
+            continue
+        if a.startswith("-") and not a.startswith("--"):
+            if len(a) >= 4 and a[2] == "=" and a[1] in short_chars:
+                val = a[3:].strip().lower()
+                if bool_false_ok and val in ("false", "0", "no"):
+                    i += 1
+                    continue
+                return True
+            if len(a) > 2 and a[:2] in value_opts:
+                i += 1
+                continue
+            for idx_c, ch in enumerate(a[1:]):
+                if ch in short_chars:
+                    return True
+                if f"-{ch}" in opt_attached_opts:
+                    # Optional attached value (e.g. `git rebase -Skid`): stop scanning this token, do NOT consume next token.
+                    break
+                if f"-{ch}" in value_opts:
+                    if idx_c == len(a) - 2 and i + 1 < n:
+                        i += 1
+                    break
+        i += 1
+    return False
+
+
+def _extract_positional_before_ddash(args, value_opts):
+    """Return positional arguments that appear BEFORE `--` (so pathspecs after `--` are not subcommands)."""
+    pos = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a in value_opts and i + 1 < n:
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a:
+            i += 1
+            continue
+        if a.startswith("-") and not a.startswith("--") and len(a) > 2 and a[:2] in value_opts:
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return pos
+
+
+def evaluate_hang_guardrails(tokens, wrappers, raw_segment, prev_op, next_op, harness, env_map=None):
+    """Conservative built-in hang prevention for foreground tool-attached commands."""
+    if not tokens:
+        return None
+
+    base = os.path.basename(tokens[0])
+    args = tokens[1:]
+    has_kill_timeout = "timeout_kill" in wrappers
+    platform = os.environ.get("PRE_TOOL_GUARD_PLATFORM") or sys.platform
+
+    # Rule 1a: Interactive editors (check finite flags ONLY before `--`; `-v` on vim/nano is interactive!)
+    if base in ("vim", "vi"):
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--version", "--help"), {"h"}, ("-u", "-i", "-c", "-S", "-s", "-w", "-W", "-T")):
+            return None
+        return (
+            "deny",
+            f"[hang-interactive-editor] `{base}` waits indefinitely on terminal input in agent shells. "
+            "Use instead: file editing tools or non-interactive scripting.",
+        )
+
+    if base == "nano":
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--version", "--help"), {"V", "h"}, ("-f", "-o", "-Q", "-r", "-s", "-T", "-C", "-Y")):
+            return None
+        return (
+            "deny",
+            "[hang-interactive-editor] `nano` waits indefinitely on terminal input in agent shells. "
+            "Use instead: file editing tools or non-interactive scripting.",
+        )
+
+    if base == "nvim":
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--version", "--help"), {"v", "h"}, ("-u", "-i", "-c", "--cmd", "-S", "-s", "-w", "-W", "-l")):
+            return None
+        if _has_flag_before_ddash(args, ("--headless",), set(), ("-u", "-i", "-c", "--cmd", "-S")) and _nvim_has_all_window_exit(args):
+            return None
+        return (
+            "deny",
+            "[hang-interactive-editor] `nvim` without `--headless` + all-window exit (`+qa`) or a kill-enforced `timeout -k` hangs in agent shells. "
+            "Use instead: file editing tools, `nvim --headless ... +qa`, or wrap with `timeout -k 5 30`.",
+        )
+
+    # Rule 1b: Interactive monitors
+    if base == "htop":
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--version", "--help"), {"V", "h"}, ("-d", "-u", "-p", "-s", "-F")):
+            return None
+        return (
+            "deny",
+            "[hang-interactive-monitor] `htop` runs interactively until quit. "
+            "Use instead: `ps aux` or `top -l 1` (macOS) / `top -bn1` (Linux).",
+        )
+
+    if base == "top":
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--help", "--version"), {"h", "v"}):
+            return None
+        finite_top = False
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            if platform == "darwin":
+                if a == "-l" and i + 1 < len(args) and _has_positive_int(args[i + 1]):
+                    finite_top = True
+                    break
+                if a.startswith("-l") and len(a) > 2 and _has_positive_int(a[2:]):
+                    finite_top = True
+                    break
+            else:
+                if a in ("-n", "--iterations") and i + 1 < len(args) and _has_positive_int(args[i + 1]):
+                    finite_top = True
+                    break
+                if a.startswith("-n") and len(a) > 2 and _has_positive_int(a[2:]):
+                    finite_top = True
+                    break
+                if a.startswith("--iterations=") and _has_positive_int(a.split("=", 1)[1]):
+                    finite_top = True
+                    break
+                if a.startswith("-") and not a.startswith("--") and "n" in a[1:]:
+                    idx_n = a.find("n", 1)
+                    rest_n = a[idx_n + 1 :]
+                    if rest_n and _has_positive_int(rest_n):
+                        finite_top = True
+                        break
+                    if not rest_n and i + 1 < len(args) and _has_positive_int(args[i + 1]):
+                        finite_top = True
+                        break
+            i += 1
+        if finite_top:
+            return None
+        hint = "`top -l 1`" if platform == "darwin" else "`top -bn1`"
+        return (
+            "deny",
+            f"[hang-interactive-monitor] `top` without a platform-valid finite sample limit runs indefinitely. "
+            f"Use instead: {hint} or `ps aux`.",
+        )
+
+    # Rule 1c: Interactive pagers (exempt only when final stdout goes to a pipe or non-terminal file)
+    if base in ("less", "more", "man"):
+        if has_kill_timeout or _has_flag_before_ddash(args, ("--version", "--help"), {"V", "h"}):
+            return None
+        # `|&` applies implicit `2>&1` AFTER explicit redirections, so scan with initial_stderr="tool".
+        init_out = "pipe" if next_op in ("|", "|&") else "tool"
+        stdout_state, _stderr_state, _fds = scan_stdio_redirections(
+            raw_segment, initial_stdout=init_out, initial_stderr="tool"
+        )
+        if stdout_state in ("pipe", "file"):
+            return None
+        alt = "`cat` / `head` / `tail`" if base in ("less", "more") else "`man <page> | col -b`"
+        return (
+            "deny",
+            f"[hang-interactive-pager] `{base}` with terminal stdout waits for interactive input. "
+            f"Use instead: {alt} or pipe/redirect stdout to a non-terminal destination.",
+        )
+
+    # Rule 1d: Git interactive modes (+ Gemini non-Zsh commit fallback)
+    if base == "git":
+        subcmd, subargs, inline_editor = _git_parse_subcommand(tokens)
+        if subcmd and not has_kill_timeout:
+            if subcmd == "rebase":
+                # Note: `--rebase-merges`, `--empty`, `-S`, and `-C` take optional/attached values, NOT a separate next token.
+                rebase_val_opts = ("-X", "--strategy-option", "-s", "--strategy", "--onto", "-x", "--exec")
+                if _has_flag_before_ddash(subargs, ("--interactive",), {"i"}, rebase_val_opts, opt_attached_opts=("-S", "-C")):
+                    return (
+                        "deny",
+                        "[hang-interactive-git] `git rebase -i` launches an interactive editor. "
+                        "Use instead: non-interactive Git commands (`git rebase`, `git cherry-pick`, `git reset`).",
+                    )
+            elif subcmd in ("add", "checkout", "reset", "restore"):
+                git_val_opts = ("-b", "-B", "--orphan", "-s", "--source", "--conflict", "--pathspec-from-file", "--chmod")
+                if _has_flag_before_ddash(subargs, ("--patch", "--interactive"), {"p", "i"}, git_val_opts):
+                    return (
+                        "deny",
+                        f"[hang-interactive-git] `git {subcmd}` with `-p`/`-i` waits for interactive hunks. "
+                        "Use instead: pass explicit file paths or non-interactive flags.",
+                    )
+            elif subcmd == "stash":
+                # Only args BEFORE `--` can name a stash subcommand; `git stash -p -- file` is implicit `push`.
+                stash_pos = _extract_positional_before_ddash(subargs, ("-m", "--message", "--pathspec-from-file"))
+                stash_action = stash_pos[0] if stash_pos else None
+                if stash_action in (None, "push", "save"):
+                    if _has_flag_before_ddash(subargs, ("--patch", "--interactive"), {"p", "i"}, ("-m", "--message", "--pathspec-from-file")):
+                        return (
+                            "deny",
+                            "[hang-interactive-git] `git stash` with `-p`/`-i` waits for interactive hunks. "
+                            "Use instead: pass explicit file paths or non-interactive flags.",
+                        )
+            elif harness == "gemini" and subcmd == "commit":
+                # Note: `-u` takes an optional attached value (`-uno`), NOT a separate next token.
+                commit_sep_val_opts = ("-c", "--reedit-message", "--author", "--date", "-t", "--template", "--cleanup", "--pathspec-from-file", "--squash")
+                has_msg = False
+                has_fixup_no_edit = False
+                has_help = False
+                explicit_edit = None  # True for `-e`/`--edit`, False for `--no-edit` (last wins)
+                ci = 0
+                while ci < len(subargs):
+                    ca = subargs[ci]
+                    if ca == "--":
+                        break
+                    if ca in ("--help", "-h"):
+                        has_help = True
+                    elif ca in ("--edit",):
+                        explicit_edit = True
+                    elif ca == "--no-edit":
+                        explicit_edit = False
+                    elif ca in ("--message", "--file", "--reuse-message"):
+                        has_msg = True
+                        if ci + 1 < len(subargs):
+                            ci += 2
+                            continue
+                    elif ca.startswith(("--message=", "--file=", "--reuse-message=")):
+                        has_msg = True
+                    elif ca == "--fixup":
+                        if ci + 1 < len(subargs):
+                            fval = subargs[ci + 1]
+                            if not fval.startswith(("amend:", "reword:")):
+                                has_fixup_no_edit = True
+                            ci += 2
+                            continue
+                    elif ca.startswith("--fixup="):
+                        fval = ca.split("=", 1)[1]
+                        if not fval.startswith(("amend:", "reword:")):
+                            has_fixup_no_edit = True
+                    elif ca in commit_sep_val_opts and ci + 1 < len(subargs):
+                        ci += 2
+                        continue
+                    elif ca.startswith("-") and not ca.startswith("--") and len(ca) > 1:
+                        consumed_next_c = False
+                        for idx_c, ch_c in enumerate(ca[1:]):
+                            if ch_c == "h":
+                                has_help = True
+                            elif ch_c == "e":
+                                explicit_edit = True
+                            elif ch_c in ("m", "F", "C"):
+                                has_msg = True
+                                if idx_c == len(ca) - 2 and ci + 1 < len(subargs):
+                                    consumed_next_c = True
+                                break
+                            elif f"-{ch_c}" in ("-c", "-t"):
+                                if idx_c == len(ca) - 2 and ci + 1 < len(subargs):
+                                    consumed_next_c = True
+                                break
+                            elif ch_c in ("u", "S"):
+                                # `-u` (`-uno`) and `-S` (`-S<keyid>`) take optional attached values, never a separate next token.
+                                break
+                        ci += 2 if consumed_next_c else 1
+                        continue
+                    ci += 1
+
+                if has_help or explicit_edit is False or ((has_msg or has_fixup_no_edit) and explicit_edit is not True):
+                    return None
+
+                # Resolve Git's effective editor in exact `git var GIT_EDITOR` precedence:
+                # 1) GIT_EDITOR (inline or env), 2) `-c core.editor=...`,
+                # 3) VISUAL (skipped by Git when effective TERM == "dumb"), 4) EDITOR.
+                def _env_var_state(var_name):
+                    if env_map and var_name in env_map:
+                        vals = [v for v in env_map[var_name] if v]
+                        if vals:
+                            return True, all(v in NON_INTERACTIVE_EDITORS for v in vals)
+                    ev = os.environ.get(var_name, "")
+                    if ev:
+                        return True, ev in NON_INTERACTIVE_EDITORS
+                    return False, False
+
+                # Git skips VISUAL when TERM is unset or equals "dumb" (but NOT when TERM="" explicitly).
+                # If an inline assignment leaves multiple candidate TERM values, treat TERM as
+                # possibly both dumb and non-dumb so neither VISUAL nor EDITOR can fail open.
+                term_can_be_dumb = False
+                term_can_be_non_dumb = False
+                if env_map and "TERM" in env_map:
+                    tvals = env_map["TERM"]
+                    if not tvals:
+                        term_can_be_dumb = True
+                        term_can_be_non_dumb = True
+                    else:
+                        term_can_be_dumb = any(v == "dumb" for v in tvals)
+                        term_can_be_non_dumb = any(v != "dumb" for v in tvals)
+                elif "TERM" not in os.environ:
+                    term_can_be_dumb = True
+                elif os.environ["TERM"] == "dumb":
+                    term_can_be_dumb = True
+                else:
+                    term_can_be_non_dumb = True
+
+                def _resolve_editor_for_term(skip_visual):
+                    for source_kind in ("GIT_EDITOR", "core.editor", "VISUAL", "EDITOR"):
+                        if source_kind == "VISUAL" and skip_visual:
+                            continue
+                        if source_kind == "core.editor":
+                            if inline_editor is not None and inline_editor != "":
+                                return inline_editor in NON_INTERACTIVE_EDITORS
+                        else:
+                            is_set, is_safe = _env_var_state(source_kind)
+                            if is_set:
+                                return is_safe
+                    return False
+
+                checks = []
+                if term_can_be_dumb:
+                    checks.append(_resolve_editor_for_term(skip_visual=True))
+                if term_can_be_non_dumb:
+                    checks.append(_resolve_editor_for_term(skip_visual=False))
+                non_interactive_ed = bool(checks) and all(checks)
+
+                if not non_interactive_ed:
+                    return (
+                        "deny",
+                        "[hang-interactive-git] `git commit` without `-m`/`-F`/`--no-edit` (or with `--edit`) may open an interactive editor under Gemini CLI. "
+                        'Use instead: `git commit -m "<message>"` or `git commit --no-edit`.',
+                    )
+        return None
+
+    # Rule 2: Unbounded follow / watch commands
+    if base == "tail":
+        if _has_flag_before_ddash(args, ("--follow",), {"f", "F"}, ("-n", "--lines", "-c", "--bytes", "-s", "--sleep-interval", "--pid")) and not has_kill_timeout:
+            return (
+                "deny",
+                "[hang-unbounded-watch] `tail -f`/`-F` runs indefinitely without a kill-enforced deadline. "
+                "Use instead: `tail -n 100 <file>` or `timeout -k 5 60 tail -f <file>`.",
+            )
+        return None
+
+    if base == "gh":
+        gh_pos = _extract_positional_args(args, ("-R", "--repo", "--hostname"))
+        if len(gh_pos) >= 2 and gh_pos[0] == "run" and gh_pos[1] == "watch" and not has_kill_timeout:
+            return (
+                "deny",
+                "[hang-unbounded-watch] `gh run watch` has no built-in timeout and can hang indefinitely on queued or approval-gated runs. "
+                "Use instead: `timeout -k 10 300 gh run watch <id> --exit-status` or `gh run view`.",
+            )
+        return None
+
+    if base in ("docker", "podman"):
+        docker_val_opts = (
+            "-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
+            "--tlscacert", "--tlscert", "--tlskey",
+            "-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory",
+            "--since", "--until", "-n", "--tail",
+        )
+        d_pos = _extract_positional_args(args, docker_val_opts)
+        is_logs = (len(d_pos) >= 1 and d_pos[0] == "logs") or (
+            len(d_pos) >= 2 and d_pos[0] in ("compose", "container") and d_pos[1] == "logs"
+        )
+        if is_logs:
+            logs_idx = next((idx_a for idx_a, tok in enumerate(args) if tok == "logs"), -1)
+            after_logs = args[logs_idx + 1 :] if logs_idx >= 0 else []
+            if _has_flag_before_ddash(after_logs, ("--follow",), {"f"}, ("--since", "--until", "-n", "--tail"), bool_false_ok=True) and not has_kill_timeout:
+                return (
+                    "deny",
+                    f"[hang-unbounded-watch] `{base} logs -f` streams indefinitely without a kill-enforced deadline. "
+                    f"Use instead: `{base} logs --tail 200` or `timeout -k 5 60 {base} logs -f ...`.",
+                )
+        return None
+
+    if base == "kubectl":
+        k_val_opts = (
+            "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
+            "-s", "--server", "--as", "--as-group", "--token", "--request-timeout",
+            "-o", "--output", "-l", "--selector", "-c", "--container", "--since", "--since-time", "--tail",
+        )
+        k_pos = _extract_positional_args(args, k_val_opts)
+        k_sub = k_pos[0] if k_pos else None
+        if k_sub == "logs" and _has_flag_before_ddash(args, ("--follow",), {"f"}, k_val_opts, bool_false_ok=True) and not has_kill_timeout:
+            return (
+                "deny",
+                "[hang-unbounded-watch] `kubectl logs -f` streams indefinitely without a kill-enforced deadline. "
+                "Use instead: drop `-f` or wrap with `timeout -k 5 60 kubectl logs -f ...`.",
+            )
+        if k_sub == "get" and _has_flag_before_ddash(args, ("--watch", "--watch-only"), {"w"}, k_val_opts, bool_false_ok=True) and not has_kill_timeout:
+            return (
+                "deny",
+                "[hang-unbounded-watch] `kubectl get -w/--watch` runs indefinitely without a kill-enforced deadline. "
+                "Use instead: drop `-w`/`--watch` or wrap with `timeout -k 5 60 kubectl get ...`.",
+            )
+        return None
+
+    return None
 
 
 def evaluate_policy(tokens, wrappers, raw_segment, policy, env_map=None):
@@ -1689,6 +2520,8 @@ def eval_command(
     heredoc_map=None,
     stdin_heredocs=None,
     inherited_env=None,
+    is_foreground=True,
+    harness="claude",
 ):
     """Evaluate `cmd` and return `(worst_decision_or_None, final_active_cwds)`."""
     if depth > 6:
@@ -1713,7 +2546,196 @@ def eval_command(
     merged_heredocs = existing_heredocs
     merged_heredocs.update(local_heredocs)
 
-    for kind, content, prev_op, next_op in split_top_level(cleaned):
+    items = split_top_level(cleaned)
+
+    def _segment_compound_delta_and_exit(raw_toks, in_case=False):
+        """Return (opened_kinds, closed_count, may_exit) for a single `cmd` segment."""
+        opened_kinds = []
+        closed_count = 0
+        may_exit = False
+        local_in_case = in_case
+        idx_t = 0
+        nt = len(raw_toks)
+        while idx_t < nt:
+            w = raw_toks[idx_t]
+            if w in ("if", "while", "until"):
+                opened_kinds.append(w)
+                idx_t += 1
+                continue
+            if w in ("for", "select"):
+                opened_kinds.append(w)
+                return opened_kinds, closed_count, may_exit
+            if w == "case":
+                opened_kinds.append("case")
+                local_in_case = True
+                if "in" in raw_toks[idx_t + 1 :]:
+                    idx_t = raw_toks.index("in", idx_t + 1) + 1
+                    continue
+                return opened_kinds, closed_count, may_exit
+            if w in ("then", "elif", "else", "do", "time", "!", "coproc", "{"):
+                idx_t += 1
+                continue
+            if w in ("fi", "done", "esac"):
+                closed_count += 1
+                if w == "esac":
+                    local_in_case = False
+                idx_t += 1
+                continue
+            if local_in_case:
+                if w == "in":
+                    idx_t += 1
+                    continue
+                # Skip `case` arm pattern like `x)`, `(x)`, or `x )`.
+                if ")" in w and not w.startswith("$(") and not w.endswith("()"):
+                    after = w.split(")", 1)[1]
+                    if after:
+                        raw_toks = list(raw_toks)
+                        raw_toks[idx_t] = after
+                    else:
+                        idx_t += 1
+                    local_in_case = False
+                    continue
+                if idx_t + 1 < nt and raw_toks[idx_t + 1] == ")":
+                    idx_t += 2
+                    local_in_case = False
+                    continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+                idx_t += 1
+                continue
+            # Skip leading redirections (e.g. `> /dev/null exit` or `2>&1 exit`).
+            if re.match(r"^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<>|<&|>&|>>|>\||&>>|&>|<|>)$", w):
+                idx_t += 2
+                continue
+            if re.match(r"^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<>|<&|>&|>>|>\||&>>|&>|<|>).+$", w):
+                idx_t += 1
+                continue
+            if w == "builtin":
+                idx_t += 1
+                if idx_t < nt and raw_toks[idx_t] == "--":
+                    idx_t += 1
+                continue
+            if w == "command":
+                idx_t += 1
+                is_lookup = False
+                while idx_t < nt and raw_toks[idx_t] in ("-p", "-v", "-V", "--"):
+                    if raw_toks[idx_t] in ("-v", "-V"):
+                        is_lookup = True
+                    if raw_toks[idx_t] == "--":
+                        idx_t += 1
+                        break
+                    idx_t += 1
+                if is_lookup:
+                    return opened_kinds, closed_count, False
+                continue
+            if os.path.basename(w) in ("exit", "return", "exec", "logout"):
+                may_exit = True
+            break
+        return opened_kinds, closed_count, may_exit
+
+    def _group_may_exit(body, gdepth=0):
+        """Return True if a brace group `{ ...; }` (current shell) can invoke exit/return/exec."""
+        if gdepth > 6:
+            return True
+        g_stack = []
+        for gk, gc, gprev, gnext in split_top_level(body):
+            g_in_case = bool(g_stack and g_stack[-1] == "case")
+            if gk == "cmd":
+                gtoks = tokenize(strip_unquoted_comment(gc))
+                if gtoks:
+                    opened, closed, g_exit = _segment_compound_delta_and_exit(gtoks, in_case=g_in_case)
+                    if g_exit and (g_in_case or (gprev not in ("|", "|&") and gnext not in ("|", "|&", "&"))):
+                        return True
+                    g_stack.extend(opened)
+                    for _ in range(closed):
+                        if g_stack:
+                            g_stack.pop()
+            elif gk == "group":
+                if not g_in_case and (gprev in ("|", "|&") or gnext in ("|", "|&", "&")):
+                    continue
+                if _group_may_exit(gc, gdepth + 1):
+                    return True
+        return False
+
+    def has_later_wait(start_idx):
+        saw_later_bg = False
+        block_stack = []
+        for future_kind, future_content, fprev, fnext in items[start_idx + 1 :]:
+            in_case = bool(block_stack and block_stack[-1] == "case")
+            if future_kind == "group":
+                # Brace groups execute in the current shell; an `exit`/`return`/`exec` inside can exit early.
+                if fprev not in ("|", "|&") and fnext not in ("|", "|&", "&") and _group_may_exit(future_content):
+                    return False
+                if fnext == "&":
+                    saw_later_bg = True
+                continue
+            if future_kind == "cmd":
+                clean_seg = strip_unquoted_comment(future_content).strip()
+                raw_toks = tokenize(clean_seg)
+                if raw_toks:
+                    opened, closed, may_exit = _segment_compound_delta_and_exit(raw_toks, in_case=in_case)
+                    # Any reachable or conditional exit/return/exec in the owning shell can skip later waits.
+                    # Inside `case`, `|` separates arm patterns rather than forming a pipeline.
+                    if may_exit and (in_case or (fprev not in ("|", "|&") and fnext not in ("|", "|&", "&"))):
+                        return False
+                    # Only a literal unquoted top-level `wait` outside compound blocks, not conditional,
+                    # not piped, not backgrounded, and joining either all jobs (`wait`) or the immediately
+                    # preceding unquoted/double-quoted `$!` joins the job.
+                    if (
+                        not block_stack
+                        and not opened
+                        and closed == 0
+                        and raw_toks[0] == "wait"
+                        and fprev not in ("&&", "||", "|", "|&")
+                        and fnext not in ("|", "|&", "&")
+                    ):
+                        # Require an exact unquoted `wait` match so `"wait" '$!'` / `'wait' '$!'` are NOT misread.
+                        m_wait = re.match(r"^wait(?:\s+(.*))?$", clean_seg)
+                        if m_wait:
+                            tail = (m_wait.group(1) or "").strip()
+                            if tail == "--":
+                                tail = ""
+                            elif tail.startswith("-- "):
+                                tail = tail[3:].strip()
+                            if not tail:
+                                return True
+                            if not saw_later_bg and tail in ("$!", '"$!"', "${!}", '"${!}"'):
+                                return True
+                    block_stack.extend(opened)
+                    for _ in range(closed):
+                        if block_stack:
+                            block_stack.pop()
+            if fnext == "&" and fprev != "compound_redir":
+                saw_later_bg = True
+        return False
+
+    def is_in_background_unit(idx):
+        """Return (in_bg, bg_end_idx, has_and_or) for the pipeline or &&/|| list containing `idx`."""
+        has_and_or = False
+        j = idx
+        while j < len(items):
+            if (
+                items[j][0] in ("group", "subshell")
+                and j + 1 < len(items)
+                and items[j + 1][0] == "cmd"
+                and items[j + 1][2] == "compound_redir"
+                and _is_redirection_only(items[j + 1][1])
+            ):
+                j += 1
+                continue
+            op = items[j][3]
+            if op == "&":
+                return True, j, has_and_or
+            if op in ("|", "|&"):
+                j += 1
+                continue
+            if op in ("&&", "||"):
+                has_and_or = True
+                j += 1
+                continue
+            return False, j, False
+        return False, idx, False
+
+    for item_idx, (kind, content, prev_op, next_op) in enumerate(items):
         if prev_op in ("&&", "||"):
             if not in_conditional:
                 fallback_cwds = set(active_cwds)
@@ -1727,9 +2749,62 @@ def eval_command(
                 in_conditional = False
             list_start_cwds = set(active_cwds)
 
-        runs_in_child_shell = prev_op == "|" or next_op in ("|", "&")
+        runs_in_child_shell = prev_op in ("|", "|&") or next_op in ("|", "|&", "&")
+        in_bg_unit, bg_end_idx, bg_has_and_or = is_in_background_unit(item_idx)
+        bg_joined_by_wait = in_bg_unit and has_later_wait(bg_end_idx)
+        seg_foreground = is_foreground and (not in_bg_unit or bg_joined_by_wait)
+
+        # Rule 3: Unredirected shell backgrounding (`&`), covering simple commands, full pipelines,
+        # compound groups/subshells, and backgrounded `&&`/`||` lists unless joined unconditionally by `wait`.
+        if is_foreground and in_bg_unit and kind in ("cmd", "group", "subshell") and not bg_joined_by_wait:
+            # A bare `a && b >/log 2>&1 &` runs in a background subshell whose inherited fds stay open;
+            # require wrapping as `( a && b ) >/log 2>&1 &` or `{ a && b; } >/log 2>&1 &`.
+            if bg_has_and_or or prev_op in ("&&", "||"):
+                return (
+                    "deny",
+                    "[hang-unredirected-bg] Backgrounding a compound `&&`/`||` list with `&` leaves the background subshell holding tool stdout/stderr open. "
+                    "Use instead: wrap and redirect the whole list, e.g. `( cmd1 && cmd2 ) </dev/null >/tmp/cmd.log 2>&1 &`, or join unconditionally with `wait`.",
+                ), active_cwds
+            eff_next_op = next_op
+            redir_seg = content
+            if kind in ("group", "subshell"):
+                # Require trailing redirections on the compound itself for brace groups (in Bash,
+                # `{ cmd >/dev/null 2>&1; } &` still holds the parent group shell's fds open).
+                # Single-command subshells `( cmd >/dev/null 2>&1 ) &` may redirect internally.
+                redir_seg = ""
+                if item_idx + 1 < len(items):
+                    nxt_kind, nxt_content, nxt_prev, nxt_next = items[item_idx + 1]
+                    if nxt_kind == "cmd" and nxt_prev == "compound_redir" and _is_redirection_only(nxt_content):
+                        redir_seg = nxt_content
+                        eff_next_op = nxt_next
+                if not redir_seg and kind == "subshell":
+                    inner_items = split_top_level(content)
+                    if len(inner_items) == 1 and inner_items[0][0] == "cmd":
+                        redir_seg = inner_items[0][1]
+            if kind != "cmd" or not _is_redirection_only(content):
+                # In Bash and Zsh, `cmd <redirs> |& next` applies explicit redirections first
+                # (with stderr still pointing at tool stderr) and THEN applies implicit `2>&1`.
+                init_out = "pipe" if eff_next_op in ("|", "|&") else "tool"
+                _out_st, _err_st, fds = scan_stdio_redirections(
+                    redir_seg, initial_stdout=init_out, initial_stderr="tool"
+                )
+                if eff_next_op == "|&":
+                    fds[2] = fds[1]
+                if eff_next_op in ("|", "|&"):
+                    pipe_ok = all(st in ("pipe", "file", "closed", "stdin") for st in fds.values())
+                else:
+                    pipe_ok = all(st in ("file", "closed", "stdin") for st in fds.values())
+                if not pipe_ok:
+                    return (
+                        "deny",
+                        "[hang-unredirected-bg] Backgrounding a command with `&` without redirecting all tool output descriptors away from the tool pipe can hang waiting for EOF. "
+                        "Use instead: redirect stdin/stdout/stderr (e.g. </dev/null >/tmp/cmd.log 2>&1 &) or join unconditionally with `wait`.",
+                    ), active_cwds
 
         if kind in ("subshell", "subst"):
+            sub_wrappers = {w for w in (inherited_wrappers or set()) if w != "timeout_kill"}
+            if "timeout_kill_group" in sub_wrappers:
+                sub_wrappers.add("timeout_kill")
             # Subshell / command substitution keeps its cwd strictly local
             if kind == "subst" and stdin_heredocs and re.search(r"\bcat\b", content):
                 for tok in stdin_heredocs:
@@ -1737,13 +2812,13 @@ def eval_command(
                     body = entry["body"] if isinstance(entry, dict) else (entry or "")
                     if body.strip():
                         res, _sc = eval_command(
-                            body, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env
+                            body, active_cwds, policy_cache, depth + 1, sub_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness
                         )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
                             return worst, active_cwds
             res, _sub_cwds = eval_command(
-                content, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env
+                content, active_cwds, policy_cache, depth + 1, sub_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness
             )
             worst = merge_decisions(worst, res)
             if worst and worst[0] == "deny":
@@ -1757,7 +2832,7 @@ def eval_command(
         if kind == "group":
             # Brace group runs in parent shell unless piped or backgrounded.
             res, group_cwds = eval_command(
-                content, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env
+                content, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness
             )
             worst = merge_decisions(worst, res)
             if not runs_in_child_shell:
@@ -1788,7 +2863,7 @@ def eval_command(
                 if isinstance(entry, dict) and not entry.get("quoted", True):
                     for subst_cmd in extract_unquoted_heredoc_substs(entry.get("body", "")):
                         res, _sc = eval_command(
-                            subst_cmd, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env
+                            subst_cmd, active_cwds, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness
                         )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
@@ -1845,21 +2920,32 @@ def eval_command(
             )
             if subpayloads:
                 for entry in subpayloads:
-                    if len(entry) == 5:
+                    if len(entry) == 6:
+                        p_cmd, p_cwd, p_wrappers, p_err, p_stdin, p_fg = entry
+                        p_fg = seg_foreground and p_fg
+                    elif len(entry) == 5:
                         p_cmd, p_cwd, p_wrappers, p_err, p_stdin = entry
+                        p_fg = seg_foreground
                     else:
                         p_cmd, p_cwd, p_wrappers, p_err = entry
                         p_stdin = None
+                        p_fg = seg_foreground
                     if p_err:
                         return ("deny", p_err), active_cwds
                     if p_cmd:
                         res, _p_cwds = eval_command(
-                            p_cmd, p_cwd, policy_cache, depth + 1, p_wrappers, merged_heredocs, p_stdin, env_assigns
+                            p_cmd, p_cwd, policy_cache, depth + 1, p_wrappers, merged_heredocs, p_stdin, env_assigns, p_fg, harness
                         )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
                             return worst, active_cwds
                 continue
+
+            if seg_foreground:
+                hang_res = evaluate_hang_guardrails(unwrapped, wrappers, content, prev_op, next_op, harness, env_assigns)
+                worst = merge_decisions(worst, hang_res)
+                if worst and worst[0] == "deny":
+                    return worst, active_cwds
 
             repo_root = find_git_root(seg_cwd)
             policy = load_policy(repo_root, policy_cache)
@@ -1877,12 +2963,16 @@ def eval_command(
     return worst, active_cwds
 
 
-def check_command(cmd, start_cwds, policy_cache, depth=0, inherited_wrappers=None):
-    res, _cwds = eval_command(cmd, start_cwds, policy_cache, depth, inherited_wrappers)
+def check_command(cmd, start_cwds, policy_cache, depth=0, inherited_wrappers=None, is_foreground=True, harness="claude"):
+    res, _cwds = eval_command(
+        cmd, start_cwds, policy_cache, depth, inherited_wrappers, is_foreground=is_foreground, harness=harness
+    )
     return res
 
 
-def can_prompt_interactively(payload):
+def can_prompt_interactively(payload, harness="claude"):
+    if harness != "claude":
+        return False
     mode = payload.get("permission_mode")
     if mode not in INTERACTIVE_MODES:
         return False
@@ -1925,10 +3015,38 @@ def can_prompt_interactively(payload):
     return False
 
 
+def parse_cli_harness(argv):
+    harness = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--harness" and i + 1 < len(argv):
+            harness = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if arg.startswith("--harness="):
+            harness = arg.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        sys.stderr.write(f"pre-tool-guard: unrecognized CLI argument `{arg}`; refusing fail-closed.\n")
+        sys.exit(2)
+    if harness is not None and harness not in VALID_HARNESSES:
+        sys.stderr.write(f"pre-tool-guard: unsupported harness `{harness}`; refusing fail-closed.\n")
+        sys.exit(2)
+    return harness
+
+
 def main():
+    global ACTIVE_HARNESS
+    cli_harness = parse_cli_harness(sys.argv[1:])
+    if cli_harness:
+        ACTIVE_HARNESS = cli_harness
+
     raw = sys.stdin.read()
     if not raw.strip():
-        sys.exit(0)
+        if cli_harness:
+            emit("deny", "pre-tool-guard received empty hook input payload; refusing fail-closed.")
+        emit_allow()
     try:
         payload = json.loads(raw)
     except Exception as exc:
@@ -1937,27 +3055,53 @@ def main():
     if not isinstance(payload, dict):
         emit("deny", "pre-tool-guard expected a JSON object hook payload.")
 
+    if ACTIVE_HARNESS is None:
+        if payload.get("hook_event_name") == "BeforeTool" or payload.get("tool_name") == "run_shell_command":
+            ACTIVE_HARNESS = "gemini"
+        else:
+            ACTIVE_HARNESS = "claude"
+
     tool_input = payload.get("tool_input")
     if tool_input is None:
-        sys.exit(0)
+        if cli_harness:
+            emit("deny", "pre-tool-guard expected 'tool_input' in shell hook payload; refusing fail-closed.")
+        emit_allow()
     if not isinstance(tool_input, dict):
         emit("deny", "pre-tool-guard expected 'tool_input' to be a JSON object.")
 
     cmd = tool_input.get("command")
-    if not isinstance(cmd, str) or not cmd.strip():
-        sys.exit(0)
+    if not isinstance(cmd, str):
+        if cli_harness or cmd is not None:
+            emit("deny", "pre-tool-guard expected string 'tool_input.command'; refusing fail-closed.")
+        emit_allow()
+    if not cmd.strip():
+        if cli_harness:
+            emit("deny", "pre-tool-guard received blank 'tool_input.command'; refusing fail-closed.")
+        emit_allow()
 
     cwd = payload.get("cwd") or os.getcwd()
     if not isinstance(cwd, str) or not cwd.strip():
         emit("deny", "pre-tool-guard received invalid 'cwd' in hook payload.")
 
+    if ACTIVE_HARNESS == "gemini" or payload.get("hook_event_name") == "BeforeTool":
+        dir_override = tool_input.get("dir_path") if "dir_path" in tool_input else tool_input.get("directory")
+        if dir_override is not None:
+            if not isinstance(dir_override, str) or not dir_override.strip():
+                emit("deny", "pre-tool-guard received invalid execution directory override in hook payload.")
+            resolved_dir = resolve_dir_arg(cwd, dir_override)
+            if not resolved_dir:
+                emit("deny", f"Cannot resolve execution directory `{dir_override}`; refusing fail-closed.")
+            cwd = resolved_dir
+
+    is_foreground = not bool(tool_input.get("run_in_background") or tool_input.get("is_background"))
+
     policy_cache = {}
-    res = check_command(cmd, cwd, policy_cache)
+    res = check_command(cmd, cwd, policy_cache, is_foreground=is_foreground, harness=ACTIVE_HARNESS)
     if not res:
-        sys.exit(0)
+        emit_allow()
 
     decision, reason = res
-    if decision == "ask" and not can_prompt_interactively(payload):
+    if decision == "ask" and not can_prompt_interactively(payload, ACTIVE_HARNESS):
         emit(
             "deny",
             f"{reason} (Cannot prompt interactively in current mode/session; ask the user to run this command directly.)",
@@ -1971,4 +3115,7 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:
-        emit("deny", f"pre-tool-guard internal error (fail closed): {exc}")
+        if ACTIVE_HARNESS in VALID_HARNESSES:
+            emit("deny", f"pre-tool-guard internal error (fail closed): {exc}")
+        sys.stderr.write(f"pre-tool-guard internal error (fail closed): {exc}\n")
+        sys.exit(2)

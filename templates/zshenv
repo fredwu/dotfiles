@@ -9,3 +9,10 @@
 if [[ "$SHLVL" -eq 1 && ! -o LOGIN ]]; then
   source "${ZDOTDIR:-$HOME}/.zprofile"
 fi
+
+_dotfiles_zshenv_root="${${(%):-%N}:A:h:h}"
+[[ -f "$_dotfiles_zshenv_root/zsh/agent-env.zsh" ]] || _dotfiles_zshenv_root="$HOME/.dotfiles"
+if [[ -f "$_dotfiles_zshenv_root/zsh/agent-env.zsh" ]]; then
+  source "$_dotfiles_zshenv_root/zsh/agent-env.zsh"
+fi
+unset _dotfiles_zshenv_root
