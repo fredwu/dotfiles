@@ -17,6 +17,66 @@ function settings(options) {
   return { ...options, configDir, stateDir, configFile: options.configFile || path.join(configDir, 'config.yaml') };
 }
 
+function isExecutableFile(file) {
+  if (!file) return false;
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+function sameFile(left, right) {
+  try {
+    const leftStat = fs.statSync(left, { bigint: true });
+    const rightStat = fs.statSync(right, { bigint: true });
+    return leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino;
+  } catch { return false; }
+}
+
+function rawJoin(base, ...parts) {
+  let result = base;
+  for (const part of parts) {
+    if (!part) continue;
+    result = result.endsWith(path.sep) ? `${result}${part}` : `${result}${path.sep}${part}`;
+  }
+  return result;
+}
+
+function rawFromCwd(cwd, target) {
+  return path.isAbsolute(target) ? target : rawJoin(cwd, target);
+}
+
+function resolveOnPath(env, cwd, name, wrapperPath) {
+  if (!env.PATH) return undefined;
+  const usable = candidate => isExecutableFile(candidate) && (!wrapperPath || !sameFile(candidate, wrapperPath));
+  for (const dir of env.PATH.split(path.delimiter)) {
+    const candidate = dir ? rawJoin(rawFromCwd(cwd, dir), name) : rawJoin(cwd, name);
+    if (usable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function resolveCodexCli(env, home, platform, wrapperPath) {
+  const fromPath = resolveOnPath(env, home, 'codex', wrapperPath);
+  if (fromPath) return fromPath;
+  const usable = candidate => isExecutableFile(candidate) && (!wrapperPath || !sameFile(candidate, wrapperPath));
+  if (platform === 'darwin') {
+    const candidates = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex'];
+    const appDirs = ['/Applications', ...(home ? [path.join(home, 'Applications')] : [])];
+    for (const dir of appDirs) {
+      for (const app of ['ChatGPT.app', 'Codex.app']) {
+        candidates.push(
+          path.join(dir, app, 'Contents/Resources/codex-cli/bin/codex'),
+          path.join(dir, app, 'Contents/Resources/codex'),
+        );
+      }
+    }
+    for (const candidate of candidates) if (usable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 function nativeEnv(options, base = process.env) {
   const p = settings(options);
   const env = { ...base, HOME: p.home, SKILLSHARE_CONFIG: p.configFile,
@@ -25,6 +85,25 @@ function nativeEnv(options, base = process.env) {
     XDG_CACHE_HOME: p.xdgCacheHome || path.join(p.home, '.cache'),
     XDG_DATA_HOME: p.xdgDataHome || path.join(p.home, '.local/share') };
   for (const key of [...ACCOUNT_OVERRIDES, 'NODE_OPTIONS']) delete env[key];
+  const codexWrapper = path.join(p.root, 'scripts/skillshare-codex');
+  if (env.SKILLSHARE_CODEX_REMOTE_PLUGINS !== '1' && isExecutableFile(codexWrapper)) {
+    const explicit = (env.SKILLSHARE_CODEX_CLI || '').trim();
+    if (explicit) {
+      const resolvedExplicit = explicit.includes(path.sep)
+        ? rawFromCwd(p.home, explicit)
+        : resolveOnPath(env, p.home, explicit, codexWrapper);
+      if (resolvedExplicit && !sameFile(resolvedExplicit, codexWrapper) && isExecutableFile(resolvedExplicit)) {
+        env.SKILLSHARE_REAL_CODEX_CLI = resolvedExplicit;
+        env.SKILLSHARE_CODEX_CLI = codexWrapper;
+      }
+    } else {
+      const discovered = resolveCodexCli(env, p.home, options.platform || process.platform, codexWrapper);
+      if (discovered) {
+        env.SKILLSHARE_REAL_CODEX_CLI = discovered;
+        env.SKILLSHARE_CODEX_CLI = codexWrapper;
+      }
+    }
+  }
   return env;
 }
 

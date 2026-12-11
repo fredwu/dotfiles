@@ -1,0 +1,106 @@
+#!/bin/bash
+# Work around Codex CLI stalling on remote plugin catalog fetches during
+# Skillshare's local `codex plugin list` inventory checks.
+#
+# Tradeoff: while active, `codex plugin list` omits remote marketplace plugins
+# (e.g. `openai-curated-remote`) and may list local `openai-curated` copies.
+# Normal `codex` usage and `~/.codex/config.toml` are unaffected.
+# Set `SKILLSHARE_CODEX_REMOTE_PLUGINS=1` for a single command to opt out.
+set -euo pipefail
+
+self_arg=${BASH_SOURCE[0]}
+if [[ "$self_arg" == */* ]]; then
+  self_dir=$(CDPATH='' cd -- "${self_arg%/*}" && pwd -P)
+  self_name=${self_arg##*/}
+else
+  self_dir=$(pwd -P)
+  self_name=$self_arg
+fi
+self_path="$self_dir/$self_name"
+
+is_runnable_codex() {
+  local candidate=$1
+  [[ -n "$candidate" && -x "$candidate" && ! -d "$candidate" && ! "$candidate" -ef "$self_path" ]]
+}
+
+resolve_codex() {
+  if is_runnable_codex "${SKILLSHARE_REAL_CODEX_CLI:-}"; then
+    printf '%s\n' "$SKILLSHARE_REAL_CODEX_CLI"
+    return 0
+  fi
+
+  if [[ -n "${PATH:-}" ]]; then
+    local remaining=$PATH dir candidate
+    while true; do
+      if [[ "$remaining" == *:* ]]; then
+        dir=${remaining%%:*}
+        remaining=${remaining#*:}
+        candidate="${dir:-.}/codex"
+        if is_runnable_codex "$candidate"; then
+          printf '%s\n' "$candidate"
+          return 0
+        fi
+      else
+        candidate="${remaining:-.}/codex"
+        if is_runnable_codex "$candidate"; then
+          printf '%s\n' "$candidate"
+          return 0
+        fi
+        break
+      fi
+    done
+  fi
+
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    local app_dirs=("/Applications")
+    if [[ -n "${HOME:-}" ]]; then
+      app_dirs+=("$HOME/Applications")
+    fi
+    local candidates=("/opt/homebrew/bin/codex" "/usr/local/bin/codex")
+    local dir app candidate
+    for dir in "${app_dirs[@]}"; do
+      for app in "ChatGPT.app" "Codex.app"; do
+        candidates+=(
+          "$dir/$app/Contents/Resources/codex-cli/bin/codex"
+          "$dir/$app/Contents/Resources/codex"
+        )
+      done
+    done
+    for candidate in "${candidates[@]}"; do
+      if is_runnable_codex "$candidate"; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    done
+  fi
+
+  return 1
+}
+
+real_codex=$(resolve_codex) || {
+  printf 'skillshare-codex: codex executable not found\n' >&2
+  exit 127
+}
+
+if [[ "${1:-}" == "plugin" && "${2:-}" == "list" && "${SKILLSHARE_CODEX_REMOTE_PLUGINS:-0}" != "1" ]]; then
+  shift 2
+  skip_disable=0
+  prev=""
+  for arg in "$@"; do
+    if [[ ( "$prev" == "--disable" || "$prev" == "--enable" ) && "$arg" == "remote_plugin" ]]; then
+      skip_disable=1
+    elif [[ ( "$prev" == "-c" || "$prev" == "--config" ) && "$arg" == features.remote_plugin* ]]; then
+      skip_disable=1
+    elif [[ "$arg" == "--disable=remote_plugin" || "$arg" == "--enable=remote_plugin" || "$arg" == "--marketplace" || "$arg" == "-m" || "$arg" == --marketplace=* || "$arg" == -m=* || "$arg" == -c=features.remote_plugin* || "$arg" == --config=features.remote_plugin* ]]; then
+      skip_disable=1
+    fi
+    prev=$arg
+  done
+
+  if [[ "$skip_disable" -eq 0 ]]; then
+    exec "$real_codex" plugin list --disable remote_plugin "$@"
+  fi
+  exec "$real_codex" plugin list "$@"
+fi
+
+exec "$real_codex" "$@"

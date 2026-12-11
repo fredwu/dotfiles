@@ -116,4 +116,33 @@ case ":${PATH:-}:" in *":/Users/fredwu/.local/bin:"*) ;; *) export PATH="${PATH:
 if typeset -f dotfiles_apply_agent_env >/dev/null 2>&1; then
   dotfiles_apply_agent_env "$_dotfiles_zprofile_root"
 fi
+if [[ -z "${SKILLSHARE_CODEX_CLI:-}" && "${SKILLSHARE_CODEX_REMOTE_PLUGINS:-0}" != "1" && -x "$_dotfiles_zprofile_root/scripts/skillshare-codex" ]]; then
+  _dotfiles_codex_found=0
+  if (( $+commands[codex] )) && [[ ! "${commands[codex]}" -ef "$_dotfiles_zprofile_root/scripts/skillshare-codex" ]]; then
+    _dotfiles_codex_found=1
+  elif [[ "$OSTYPE" == darwin* ]]; then
+    for _dotfiles_codex_candidate in \
+      /opt/homebrew/bin/codex \
+      /usr/local/bin/codex \
+      /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex \
+      /Applications/ChatGPT.app/Contents/Resources/codex \
+      /Applications/Codex.app/Contents/Resources/codex-cli/bin/codex \
+      /Applications/Codex.app/Contents/Resources/codex \
+      "$HOME/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex" \
+      "$HOME/Applications/ChatGPT.app/Contents/Resources/codex" \
+      "$HOME/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex" \
+      "$HOME/Applications/Codex.app/Contents/Resources/codex"
+    do
+      if [[ -x "$_dotfiles_codex_candidate" && ! -d "$_dotfiles_codex_candidate" && ! "$_dotfiles_codex_candidate" -ef "$_dotfiles_zprofile_root/scripts/skillshare-codex" ]]; then
+        _dotfiles_codex_found=1
+        break
+      fi
+    done
+    unset _dotfiles_codex_candidate
+  fi
+  if [[ "$_dotfiles_codex_found" -eq 1 ]]; then
+    export SKILLSHARE_CODEX_CLI="$_dotfiles_zprofile_root/scripts/skillshare-codex"
+  fi
+  unset _dotfiles_codex_found
+fi
 unset _dotfiles_zprofile_root

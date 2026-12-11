@@ -52,7 +52,7 @@ if(bin==='git'){
 if(args[0]==='--version'){console.log(bin+' 99.0.0');process.exit(0);}
 if(args.includes('--help')){console.log('plugin install add --scope --json');process.exit(0);}
 const stateFile=path.join(home,bin+'-native.json'),state=get(stateFile);
-if(args.join(' ')==='plugin list --json'){console.log(JSON.stringify(bin==='codex'?{installed:state.installed}:state.installed));process.exit(0);}
+if(args[0]==='plugin'&&args[1]==='list'&&args.at(-1)==='--json'){console.log(JSON.stringify(bin==='codex'?{installed:state.installed}:state.installed));process.exit(0);}
 if(args.join(' ')==='plugin marketplace list --json'){console.log(JSON.stringify(bin==='codex'?{marketplaces:state.marketplaces}:state.marketplaces));process.exit(0);}
 if(args.slice(0,3).join(' ')==='plugin marketplace add'){
  const root=args[3],catalog=get(path.join(root,'.claude-plugin/marketplace.json'));
@@ -233,13 +233,13 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(shimLog)}, JSON.stringify(args) + '\\n');
-if (args[0] === 'sync' && args[1] === 'plugins' && args[2] === '--dry-run') {
+if (args[0] === 'sync' && args[1] === 'plugins' && args[2] === '--target' && args[3] === 'claude' && args[4] === '--dry-run') {
   process.stdout.write(JSON.stringify({ blocked: true, changes: [] }) + '\\n');
   process.exit(1);
 }
-if (args[0] === 'sync' && args[1] === 'plugins' && args[2] === 'demo') {
+if (args[0] === 'sync' && args[1] === 'plugins' && args[2] === 'demo' && args[3] === '--target' && args[4] === 'claude') {
   process.stdout.write(JSON.stringify({ blocked: true, changes: [] }) + '\\n');
-  process.exit(0);
+  process.exit(1);
 }
 try {
   const out = execFileSync(${JSON.stringify(realSkillshare)}, args, { encoding: 'utf8' });
@@ -255,9 +255,158 @@ try {
   assert.deepEqual(sync.preparePlugins(fallbackOptions).map(item => item.action), ['hold', 'managed']);
   const shimCalls = fs.readFileSync(shimLog, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(
-    shimCalls.filter(args => args[0] === 'sync' && args[1] === 'plugins').map(args => args[2]),
-    ['--dry-run', 'demo', 'demo-two'],
+    shimCalls.filter(args => args[0] === 'sync' && args[1] === 'plugins').map(args => args.slice(2, 5)),
+    [
+      ['--target', 'claude', '--dry-run'],
+      ['demo', '--target', 'claude'],
+      ['demo-two', '--target', 'claude'],
+    ],
   );
+});
+
+test('preparePlugins scopes previews by target so unrelated codex bindings are not queried', () => {
+  const options = config.paths({ ...fixture(false), depsDir: process.env.SKILLSHARE_TEST_DEPS || path.join(repository, '.local/skillshare-node') });
+  options.pluginsFile = path.join(options.home, 'portable-plugins.json');
+  write(options.pluginsFile, { version: 1, plugins: [recipe] });
+  const sync = require('../lib/skillshare-sync');
+  assert.equal(sync.preparePlugins({ ...options, bootstrap: true })[0].action, 'add');
+  // Install a real Codex binding + state receipt on the same package so an unscoped preview would query Codex.
+  assert.equal(plugins.rebuildPlugin({ ...recipe, target: 'codex' }, options).action, 'add');
+
+  const failingCodex = path.join(options.home, 'bin/codex');
+  write(failingCodex, `#!${process.execPath}\nconst fs=require('node:fs'),path=require('node:path');\nfs.appendFileSync(path.join(process.env.HOME,'codex-unexpected.jsonl'),JSON.stringify(process.argv.slice(2))+'\\n');\nprocess.exit(99);\n`);
+  fs.chmodSync(failingCodex, 0o700);
+
+  // Confirm an unscoped sync preview would fail against the broken codex binding (proving the test catches regressions).
+  const unscoped = sync.native(['sync', 'plugins', '--dry-run', '--json'], { ...options, dryRun: false }, true);
+  assert.notEqual(unscoped.status, 0);
+  assert(fs.existsSync(path.join(options.home, 'codex-unexpected.jsonl')));
+  fs.unlinkSync(path.join(options.home, 'codex-unexpected.jsonl'));
+
+  // Target-scoped preparePlugins only queries claude and never invokes codex.
+  assert.equal(sync.preparePlugins(options)[0].action, 'managed');
+  assert(!fs.existsSync(path.join(options.home, 'codex-unexpected.jsonl')));
+});
+
+test('preparePlugins keeps legacy codex receipt inventory on the fast path while honoring explicit SKILLSHARE_CODEX_CLI', () => {
+  const options = config.paths({ ...fixture(false), depsDir: process.env.SKILLSHARE_TEST_DEPS || path.join(repository, '.local/skillshare-node') });
+  options.pluginsFile = path.join(options.home, 'portable-plugins.json');
+  write(options.pluginsFile, { version: 1, plugins: [recipe] });
+  const sync = require('../lib/skillshare-sync');
+  assert.equal(sync.preparePlugins({ ...options, bootstrap: true })[0].action, 'add');
+
+  // Seed an unresolved legacy Codex receipt in Skillshare's plugin state so Skillshare's adoptLegacy probes Codex even on --target claude.
+  const stateRoot = path.join(options.home, '.local/state/skillshare/plugins');
+  const hashDir = fs.readdirSync(stateRoot).find(entry => fs.existsSync(path.join(stateRoot, entry, 'state.json')));
+  assert(hashDir, 'expected Skillshare plugin state directory');
+  const stateFile = path.join(stateRoot, hashDir, 'state.json');
+  const state = read(stateFile);
+  state.bindings['legacy-codex'] = {
+    codex: {
+      legacy: {
+        intent: 'a'.repeat(64),
+        store: JSON.stringify(['codex', path.join(options.home, '.codex'), '', '']),
+        binding: { imported: true, id: 'legacy-codex@team', version: '1.0.0' },
+      },
+    },
+  };
+  write(stateFile, state);
+
+  // Point SKILLSHARE_CODEX_CLI directly at a custom executable that supports remote_plugin and fails if called without --disable remote_plugin.
+  const customCodex = path.join(options.home, 'custom-codex');
+  const customLog = path.join(options.home, 'custom-codex.jsonl');
+  write(customCodex, `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(customLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === '--version') { console.log('codex 99.0.0'); process.exit(0); }
+if (args[0] === 'features' && args[1] === 'list') { console.log('remote_plugin                            stable             true'); process.exit(0); }
+if (args[0] === 'plugin' && args[1] === 'list') {
+  if (!(args.includes('--disable') && args.includes('remote_plugin'))) process.exit(88);
+  console.log(JSON.stringify({ installed: [] }));
+  process.exit(0);
+}
+if (args.join(' ') === 'plugin marketplace list --json') { console.log(JSON.stringify({ marketplaces: [] })); process.exit(0); }
+process.exit(1);
+`);
+  fs.chmodSync(customCodex, 0o700);
+  const customOptions = { ...options, env: { ...options.env, SKILLSHARE_CODEX_CLI: customCodex } };
+  delete customOptions.env.SKILLSHARE_CODEX_REMOTE_PLUGINS;
+
+  assert.equal(sync.preparePlugins(customOptions)[0].action, 'managed');
+  const recorded = fs.readFileSync(customLog, 'utf8').trim().split('\n').map(JSON.parse);
+  assert(recorded.some(args => args[0] === 'plugin' && args[1] === 'list' && args.includes('--disable') && args.includes('remote_plugin')));
+});
+
+test('skillshare-codex execs directly with --disable remote_plugin and honors overrides, PATH rules, and signals', () => {
+  const { execFileSync, spawn } = require('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skillshare codex wrapper '));
+  roots.push(root);
+  const globDir = path.join(root, 'dir[1]');
+  const fakeCodex = path.join(globDir, 'codex');
+  const wrapper = path.join(repository, 'scripts/skillshare-codex');
+  write(fakeCodex, `#!${process.execPath}
+'use strict';
+const args = process.argv.slice(2);
+if (process.env.SLEEP_FOR_SIGNAL === '1') {
+  process.stdout.write('READY:' + process.pid + '\\n');
+  setTimeout(() => {}, 30000);
+  return;
+}
+process.stdout.write(JSON.stringify(args) + '\\n');
+`);
+  fs.chmodSync(fakeCodex, 0o700);
+  const env = { ...process.env, PATH: `${globDir}${path.delimiter}${process.env.PATH}` };
+  delete env.SKILLSHARE_REAL_CODEX_CLI;
+  delete env.SKILLSHARE_CODEX_REMOTE_PLUGINS;
+
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--disable', 'remote_plugin', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--marketplace', 'team', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--marketplace', 'team', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--disable', 'remote_plugin', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--disable', 'remote_plugin', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--enable', 'remote_plugin', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--enable', 'remote_plugin', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--enable=remote_plugin', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--enable=remote_plugin', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '-c', 'features.remote_plugin=true', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '-c', 'features.remote_plugin=true', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--config=features.remote_plugin=true', '--json'], { env, encoding: 'utf8' })),
+    ['plugin', 'list', '--config=features.remote_plugin=true', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['plugin', 'list', '--json'], { env: { ...env, SKILLSHARE_CODEX_REMOTE_PLUGINS: '1' }, encoding: 'utf8' })),
+    ['plugin', 'list', '--json']);
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['--version'], { env, encoding: 'utf8' })),
+    ['--version']);
+  // Trailing empty PATH entry resolves '.' without globbing.
+  assert.deepEqual(JSON.parse(execFileSync(wrapper, ['--version'], {
+    cwd: globDir,
+    env: { ...env, PATH: `${path.join(root, 'missing')}:` },
+    encoding: 'utf8',
+  })), ['--version']);
+
+  // Verify exec replaces the wrapper process with zero intermediate child processes: child PID equals wrapper PID and terminates immediately on SIGTERM.
+  return new Promise((resolve, reject) => {
+    const child = spawn(wrapper, ['plugin', 'list', '--json'], { env: { ...env, SLEEP_FOR_SIGNAL: '1' } });
+    let stdout = '';
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString('utf8');
+      const match = /^READY:(\d+)\n/.exec(stdout);
+      if (match) {
+        assert.equal(Number(match[1]), child.pid, 'wrapper must exec codex directly so signals hit codex');
+        child.kill('SIGTERM');
+      }
+    });
+    child.on('error', reject);
+    child.on('exit', (code, signal) => {
+      try {
+        assert.equal(signal, 'SIGTERM');
+        assert.equal(code, null);
+        resolve();
+      } catch (error) { reject(error); }
+    });
+  });
 });
 
 test('rebuild refuses native import substitution, dry-run is pure, and local adoption never runs a CLI', () => {

@@ -81,12 +81,66 @@ after(() => {
 test('native environment pins fixture roots and removes inherited routing and Node injection', () => {
   const p = fixture();
   const base = { ...process.env, CLAUDE_CONFIG_DIR: 'gamma', CODEX_HOME: 'other', OPENCODE_CONFIG_DIR: 'other', PI_CODING_AGENT_DIR: 'other', GROK_HOME: 'other', NODE_OPTIONS: '--require=missing' };
+  delete base.SKILLSHARE_CODEX_CLI;
+  delete base.SKILLSHARE_REAL_CODEX_CLI;
+  delete base.SKILLSHARE_CODEX_REMOTE_PLUGINS;
   const before = { ...base };
-  const env = runtime.nativeEnv(p, base);
+  const env = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin') });
   for (const key of [...runtime.ACCOUNT_OVERRIDES, 'NODE_OPTIONS']) assert.equal(env[key], undefined);
   assert.equal(env.HOME, p.home);
   assert.equal(env.SKILLSHARE_CONFIG, path.join(p.configDir, 'config.yaml'));
+  assert.equal(env.SKILLSHARE_CODEX_CLI, undefined);
   assert.equal(env.XDG_CONFIG_HOME, path.dirname(p.configDir));
+  const wrapper = path.join(p.root, 'scripts/skillshare-codex');
+  write(wrapper, '#!/bin/bash\n');
+  fs.chmodSync(wrapper, 0o700);
+  // Missing Codex on Linux must not register the wrapper (preserves Skillshare missing-CLI detection).
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin') }).SKILLSHARE_CODEX_CLI, undefined);
+  // Runnable Codex on PATH registers the wrapper and pins the resolved binary.
+  const binDir = path.join(p.home, 'codex-bin');
+  const fakeCodex = path.join(binDir, 'codex');
+  write(fakeCodex, '#!/bin/sh\n');
+  fs.chmodSync(fakeCodex, 0o700);
+  const discovered = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: binDir });
+  assert.equal(discovered.SKILLSHARE_CODEX_CLI, wrapper);
+  assert.equal(discovered.SKILLSHARE_REAL_CODEX_CLI, fakeCodex);
+  // Relative PATH entries resolve against options.home (Skillshare's launch cwd) and become absolute.
+  const relDiscovered = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: 'codex-bin:/nonexistent' });
+  assert.equal(relDiscovered.SKILLSHARE_CODEX_CLI, wrapper);
+  assert.equal(relDiscovered.SKILLSHARE_REAL_CODEX_CLI, fakeCodex);
+  // Explicit executable SKILLSHARE_CODEX_CLI (including relative to options.home) is wrapped while honoring the caller's executable.
+  const customCodex = path.join(p.home, 'custom/codex');
+  write(customCodex, '#!/bin/sh\n');
+  fs.chmodSync(customCodex, 0o700);
+  const wrappedCustom = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin'), SKILLSHARE_CODEX_CLI: customCodex });
+  assert.equal(wrappedCustom.SKILLSHARE_CODEX_CLI, wrapper);
+  assert.equal(wrappedCustom.SKILLSHARE_REAL_CODEX_CLI, customCodex);
+  const wrappedRelCustom = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin'), SKILLSHARE_CODEX_CLI: 'custom/codex' });
+  assert.equal(wrappedRelCustom.SKILLSHARE_CODEX_CLI, wrapper);
+  assert.equal(wrappedRelCustom.SKILLSHARE_REAL_CODEX_CLI, customCodex);
+  // Preserve symlink + '..' filesystem resolution instead of lexically collapsing '..' before symlink traversal.
+  const nestedTarget = path.join(p.home, 'real-parent/nested');
+  fs.mkdirSync(nestedTarget, { recursive: true });
+  link(nestedTarget, path.join(p.home, 'symlink-dir'));
+  // Lexically `symlink-dir/../codex-bin` would collapse to `codex-bin`, but filesystem traversal goes to `real-parent/codex-bin` (missing).
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: `symlink-dir/../codex-bin:${binDir}` }).SKILLSHARE_REAL_CODEX_CLI, fakeCodex);
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin'), SKILLSHARE_CODEX_CLI: 'symlink-dir/../codex-bin/codex' }).SKILLSHARE_CODEX_CLI, 'symlink-dir/../codex-bin/codex');
+  // An executable reached via `symlink/..` whose lexically collapsed path matches the wrapper must still win over sameFile exclusion.
+  const distinctCodex = path.join(p.home, 'real-parent/skillshare-codex');
+  write(distinctCodex, '#!/bin/sh\n');
+  fs.chmodSync(distinctCodex, 0o700);
+  link(nestedTarget, path.join(p.root, 'scripts/symlink-dir'));
+  const lexicallyWrapperPath = `${p.root}/scripts/symlink-dir/../skillshare-codex`;
+  const wrappedDistinct = runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin'), SKILLSHARE_CODEX_CLI: lexicallyWrapperPath });
+  assert.equal(wrappedDistinct.SKILLSHARE_CODEX_CLI, wrapper);
+  assert.equal(wrappedDistinct.SKILLSHARE_REAL_CODEX_CLI, lexicallyWrapperPath);
+  // A direct symlink to the wrapper itself is still excluded to prevent recursion.
+  link(wrapper, path.join(p.home, 'wrapper-alias/codex'));
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: `${path.join(p.home, 'wrapper-alias')}:${binDir}` }).SKILLSHARE_REAL_CODEX_CLI, fakeCodex);
+  // Non-existent explicit SKILLSHARE_CODEX_CLI passes through untouched so Skillshare reports the missing path.
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: path.join(p.home, 'empty-bin'), SKILLSHARE_CODEX_CLI: '/nonexistent/codex' }).SKILLSHARE_CODEX_CLI, '/nonexistent/codex');
+  // Opt-out bypasses the wrapper.
+  assert.equal(runtime.nativeEnv({ ...p, platform: 'linux' }, { ...base, PATH: binDir, SKILLSHARE_CODEX_REMOTE_PLUGINS: '1' }).SKILLSHARE_CODEX_CLI, undefined);
   assert(require('node:util').isDeepStrictEqual(base, before), 'input environment must remain unchanged');
   assert.throws(() => runtime.runNative(['sync', '-g'], { ...p, dryRun: true }), /Dry-run cannot execute/);
 });

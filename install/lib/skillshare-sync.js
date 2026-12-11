@@ -349,18 +349,26 @@ function preparePlugins(options) {
   const packages = yamlValue(options.configFile, options).plugins?.packages || {};
   const settings = path.join(options.home, '.claude/settings.json');
   const claudeEnablement = fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, 'utf8')).enabledPlugins : {};
-  let bulkPlan;
-  let bulkChecked = false;
+  const bulkPlans = new Map();
   const previewFor = recipe => {
-    if (!bulkChecked) {
-      bulkChecked = true;
-      const bulk = native(['sync', 'plugins', '--dry-run', '--json'], { ...options, dryRun: false }, true);
+    if (!bulkPlans.has(recipe.target)) {
+      const bulk = native(['sync', 'plugins', '--target', recipe.target, '--dry-run', '--json'], { ...options, dryRun: false }, true);
       const candidate = bulk.data?.plan || bulk.data;
-      if (bulk.status === 0 && candidate && !candidate.blocked && Array.isArray(candidate.changes)) bulkPlan = candidate;
+      bulkPlans.set(
+        recipe.target,
+        bulk.status === 0 && candidate && !candidate.blocked && Array.isArray(candidate.changes) ? candidate : null,
+      );
     }
+    const bulkPlan = bulkPlans.get(recipe.target);
     if (bulkPlan) return bulkPlan;
-    const preview = native(['sync', 'plugins', recipe.name, '--dry-run', '--json'], { ...options, dryRun: false }).data;
-    return preview.plan || preview;
+    const preview = native(['sync', 'plugins', recipe.name, '--target', recipe.target, '--dry-run', '--json'], { ...options, dryRun: false }, true);
+    const plan = preview.data?.plan || preview.data;
+    if (preview.status !== 0 && !plan?.blocked) {
+      const error = new Error(`Subprocess failed: ${path.basename(options.skillshare || 'skillshare')} (status ${preview.status})`);
+      error.result = preview;
+      throw error;
+    }
+    return plan;
   };
   return plugins.loadPlugins(file).plugins.map(recipe => {
     const summary = { name: recipe.name, target: recipe.target };
