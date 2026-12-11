@@ -326,17 +326,36 @@ const targetSelects = (filters, name) =>
   (!filters.include?.length || filters.include.some(pattern => globMatches(pattern, name))) &&
   !(filters.exclude || []).some(pattern => globMatches(pattern, name));
 
+function readSkillManifest(directory) {
+  const file = path.join(directory, '.skillshare-manifest.json');
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  return JSON.parse(text);
+}
+
+const isManagedCopy = (manifest, name) =>
+  typeof manifest?.managed?.[name] === 'string' && manifest.managed[name] !== '' && manifest.managed[name] !== 'symlink';
+
 function assertSkillLinks(options, intent, requirePresent = false) {
   const skills = native(['list', '--json'], options).data.filter(item => item.kind === 'skill');
   for (const [name, target] of Object.entries(intent.config.targets)) {
     if (!target.skills?.path || target.skills.enabled === false) continue;
+    const mode = target.skills.mode || intent.config.mode || 'merge';
+    const manifest = mode === 'copy' ? readSkillManifest(target.skills.path) : null;
     for (const skill of skills.filter(item => targetSelects(target.skills, item.name))) {
       const destination = path.join(target.skills.path, skill.name);
       const source = path.join(intent.config.sources.skills, skill.relPath);
       let info;
       try { info = fs.lstatSync(destination); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (!info && !requirePresent) continue;
-      if (!info?.isSymbolicLink() || path.resolve(path.dirname(destination), fs.readlinkSync(destination)) !== path.resolve(source)) {
+      const isSourceLink = Boolean(info?.isSymbolicLink() &&
+        path.resolve(path.dirname(destination), fs.readlinkSync(destination)) === path.resolve(source));
+      if (mode === 'copy') {
+        const isTrackedCopy = Boolean(info?.isDirectory() && !info.isSymbolicLink() && isManagedCopy(manifest, skill.name));
+        if (requirePresent ? !isTrackedCopy : (!isTrackedCopy && !isSourceLink)) {
+          throw new Error(`Shared skill copy needs attention; local files preserved: ${name}/${skill.name}`);
+        }
+      } else if (!isSourceLink) {
         throw new Error(`Shared skill link needs attention; local files preserved: ${name}/${skill.name}`);
       }
     }

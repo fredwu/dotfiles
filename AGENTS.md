@@ -11,4 +11,5 @@
   ```
 
 - Do not add the tag to a vendor skill, and do not edit a vendor skill locally. Its upstream updates replace local changes.
+- After editing, adding, or removing skills in `ai/skillshare/skills`, run `./scripts/skillshare-sync` so copy-mode targets (Antigravity at `~/.gemini/config/skills`) receive updated files.
 - To list the custom skills, run `grep -lx '  origin: custom' ai/skillshare/skills/*/SKILL.md`.

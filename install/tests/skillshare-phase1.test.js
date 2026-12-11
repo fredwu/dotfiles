@@ -211,9 +211,12 @@ try {
   });
   check('native account targets sync shared skills and skip disabled targets', () => {
     native(a, ['sync', '--json', '-g']);
-    for (const rel of ['.claude/skills/example', '.claude-gamma/skills/example', '.agents/skills/example', '.config/mimocode/skills/example', '.gemini/config/skills/example']) {
+    for (const rel of ['.claude/skills/example', '.claude-gamma/skills/example', '.agents/skills/example', '.config/mimocode/skills/example']) {
       assert(fs.lstatSync(path.join(a.home, rel)).isSymbolicLink());
     }
+    const antigravitySkill = path.join(a.home, '.gemini/config/skills/example');
+    assert(fs.lstatSync(antigravitySkill).isDirectory() && !fs.lstatSync(antigravitySkill).isSymbolicLink());
+    assert(fs.lstatSync(path.join(antigravitySkill, 'SKILL.md')).isFile());
     assert(!fs.existsSync(path.join(a.home, '.codex/skills/example')));
     assert(!fs.existsSync(path.join(a.home, '.grok/skills/example')));
   });

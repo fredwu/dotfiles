@@ -256,9 +256,14 @@ test('the tracked intent bootstraps all runtime targets and detects replaced sha
   write(path.join(options.home, '.cua-driver/skills/cua-driver/SKILL.md'), '---\nname: cua-driver\ndescription: Fixture updater-owned skill\n---\nUse the updater.\n');
   const result = sync.synchronize({ ...options, bootstrap: true });
   assert.equal(result.external.length, 0);
-  for (const relative of ['.claude/skills', '.claude-gamma/skills', '.agents/skills', '.config/mimocode/skills', '.gemini/config/skills']) {
+  for (const relative of ['.claude/skills', '.claude-gamma/skills', '.agents/skills', '.config/mimocode/skills']) {
     assert(fs.lstatSync(path.join(options.home, relative, 'example')).isSymbolicLink());
     assert(fs.lstatSync(path.join(options.home, relative, 'cua-driver')).isSymbolicLink());
+  }
+  for (const skill of ['example', 'cua-driver']) {
+    const copied = path.join(options.home, '.gemini/config/skills', skill);
+    assert(fs.lstatSync(copied).isDirectory() && !fs.lstatSync(copied).isSymbolicLink());
+    assert(fs.lstatSync(path.join(copied, 'SKILL.md')).isFile() && !fs.lstatSync(path.join(copied, 'SKILL.md')).isSymbolicLink());
   }
   for (const client of ['.codex', '.grok']) assert(!fs.existsSync(path.join(options.home, client, 'skills/example')));
   const collision = path.join(options.home, '.claude/skills/example');
@@ -266,6 +271,33 @@ test('the tracked intent bootstraps all runtime targets and detects replaced sha
   write(path.join(collision, 'SKILL.md'), 'vendor replaced this link');
   assert.throws(() => sync.synchronize(options), /local files preserved/);
   assert.equal(fs.readFileSync(path.join(collision, 'SKILL.md'), 'utf8'), 'vendor replaced this link');
+});
+
+test('copy-mode targets transition from merge symlinks, propagate updates, preserve local skills, and detect collisions', () => {
+  const options = fixture();
+  const antigravityDir = path.join(options.home, '.gemini/config/skills');
+  const intent = JSON.parse(fs.readFileSync(options.intentFile, 'utf8'));
+  intent.config.targets.antigravity = { skills: { path: antigravityDir, mode: 'merge' } };
+  write(options.intentFile, intent);
+  write(path.join(antigravityDir, 'local-only/SKILL.md'), 'local stays\n');
+  sync.synchronize({ ...options, bootstrap: true });
+  assert(fs.lstatSync(path.join(antigravityDir, 'example')).isSymbolicLink());
+
+  intent.config.targets.antigravity.skills.mode = 'copy';
+  write(options.intentFile, intent);
+  sync.synchronize(options);
+  const copied = path.join(antigravityDir, 'example');
+  assert(fs.lstatSync(copied).isDirectory() && !fs.lstatSync(copied).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(antigravityDir, 'local-only/SKILL.md'), 'utf8'), 'local stays\n');
+
+  write(path.join(options.root, 'ai/skillshare/skills/example/SKILL.md'), '---\nname: example\ndescription: Updated copy.\n---\nUpdated.\n');
+  sync.synchronize(options);
+  assert(fs.readFileSync(path.join(copied, 'SKILL.md'), 'utf8').includes('Updated.'));
+
+  write(path.join(antigravityDir, 'colliding/SKILL.md'), 'unmanaged local skill\n');
+  write(path.join(options.root, 'ai/skillshare/skills/colliding/SKILL.md'), '---\nname: colliding\ndescription: Source skill.\n---\nSource.\n');
+  assert.throws(() => sync.synchronize(options), /local files preserved/);
+  assert.equal(fs.readFileSync(path.join(antigravityDir, 'colliding/SKILL.md'), 'utf8'), 'unmanaged local skill\n');
 });
 
 test('OpenCode JSONC and every selected destination are checked positively', () => {

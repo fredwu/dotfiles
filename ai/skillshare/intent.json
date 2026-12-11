@@ -13,7 +13,7 @@
         "skills": {"path": "${home}/.config/mimocode/skills", "mode": "merge"}
       },
       "antigravity": {
-        "skills": {"path": "${home}/.gemini/config/skills", "mode": "merge", "exclude": ["mimo-browser-use__*"]}
+        "skills": {"path": "${home}/.gemini/config/skills", "mode": "copy", "exclude": ["mimo-browser-use__*"]}
       },
       "claude": {
         "skills": {"path": "${home}/.claude/skills", "mode": "merge", "exclude": ["mimo-browser-use__*"]}
