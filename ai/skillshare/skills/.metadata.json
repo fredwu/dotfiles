@@ -62,6 +62,33 @@
         "references/trash.md": "sha256:2c708df8e50b415b51713bddfbdb8ea95620e35ed49110946fcfcd0047c66945",
         "scripts/run.sh": "sha256:e434ebdb7d3ae0b37c00ddc36687bc975da9e766b8cb863f9aed9a624ebbdfa9"
       }
+    },
+    "x-post-reader": {
+      "source": "https://github.com/escape9th/x-post-reader",
+      "type": "github",
+      "installed_at": "2026-12-11T12:56:26.078018+11:00",
+      "repo_url": "https://github.com/escape9th/x-post-reader.git",
+      "version": "ff67d14",
+      "commit": "ff67d14ada6bc906640520a9d5de93a2c8cc18d8",
+      "file_hashes": {
+        ".gitignore": "sha256:9238be7eef1f30cc0be23a6e6a5ef23a0447cfa84904683ac83366979128c7b0",
+        "LICENSE": "sha256:aff57f79d162e25ab2b42c71e28bcf28846662fcac6ec880ca8e8c5100bcfb9b",
+        "PROMOTION.md": "sha256:024df3995a59753b4312c0cc2303772426ee117b8eff5edfb72f5a7db319c764",
+        "README.md": "sha256:8fcc7f7109e6bb0d56e1817fe7bb026e3ac2bebab64c17da5d96a4677b6bcf39",
+        "SKILL.md": "sha256:0b143773086ec02ba19109af41c0744964e41cf90672a5e7a9d3755a355d1eee",
+        "glama.json": "sha256:f0e4bf813da730e4b7dd6825be245f19fec9720f32c6f5b268f3797b64cd4bf1",
+        "mcp/README.md": "sha256:29b5eacb77f53962fa2f84fd6b1de563c24dfc36ef853c37434f687557ded0cb",
+        "mcp/server.py": "sha256:f7f97ba84cff46635d92cc7ba095e8ab68544266cef6788d0286f3492d74124e",
+        "scripts/xpost.py": "sha256:ee992a76b30bbd784901d7c2b7cace494842994d7aeb86f81a3c29ee42dcf7c9"
+      }
     }
-  }
+  },
+  "source_baselines": [
+    {
+      "repo_url": "https://github.com/escape9th/x-post-reader.git",
+      "skills": [
+        "."
+      ]
+    }
+  ]
 }
