@@ -13,7 +13,7 @@ Own assessment, repairs, verification, and completion for code, planning, or doc
 
 Resolve the reviewer sequence under [Reviewer selection](../code-review/references/reviewer-selection.md) (loop mode) and [Two-pass review](../code-review/references/two-pass-review.md). Each sequential stage (`internal`, then the external loop or combined external panel) runs as its own loop invocation with its own target-based round cap (**5 rounds** for code/implementation; **3 rounds** for plans/documentation); all reviewers in one external panel (including both families of any two-pass provider) run in parallel and share that stage's cap.
 
-Examples: `/code-review-loop` (internal), `/code-review-loop claude` (Claude), `/code-review-loop claude, codex, and grok` (combined panel), `/code-review-loop internal and claude & codex` (internal, then combined panel), `/code-review-loop claude and codex x 2` (Opus + Sol + Astra combined panel).
+Examples: `/code-review-loop` (internal), `/code-review-loop claude` (Claude), `/code-review-loop claude, codex, and grok` (combined panel), `/code-review-loop internal and claude & codex` (internal, then combined panel), `/code-review-loop claude and codex x 2` (Opus + Astra + Sol combined panel).
 
 ## Coordinate review
 

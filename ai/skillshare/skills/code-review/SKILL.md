@@ -15,7 +15,7 @@ When you are the delegated reviewer, skip reviewer selection, review the target 
 
 In one-shot mode, when multiple reviewers are selected (multiple external reviewers, `internal` plus external reviewer(s), or a two-pass repeat such as `codex x 2`), launch all selected reviewers **in parallel** against the same unchanged target, wait for all of them, deduplicate and merge overlapping findings by root cause, and return one combined review.
 
-Examples: `/code-review` (internal), `/code-review claude` (Claude), `/code-review claude, codex, and grok` (parallel), `/code-review internal and claude` (parallel), `/code-review codex x 2` (Sol + Astra in parallel).
+Examples: `/code-review` (internal), `/code-review claude` (Claude), `/code-review claude, codex, and grok` (parallel), `/code-review internal and claude` (parallel), `/code-review codex x 2` (Astra + Sol in parallel).
 
 ## Establish the target
 
