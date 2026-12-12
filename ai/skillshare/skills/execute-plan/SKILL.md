@@ -34,8 +34,9 @@ Progress reporting is required output for the whole execution, not optional narr
 - Write `N/T` exactly, not `N of T`. Combine a completion and the next start in one message, for example `Phase 1/3 complete; starting Phase 2/3: Import validation · ~25% overall`. Add the marker to messages you send anyway; do not send extra messages only to update it.
 - Estimate `P` across the full execution: implementation, each phase final-pass, every selected review loop, likely repairs, and the closing final-pass. Weight phases by expected effort and reserve a realistic share for review and completion work; finishing the last phase does not mean execution is nearly done. When entered from `ship-plan`, continue its single overall `~P%` estimate without resetting to 0%. Re-estimate at each message. The value can stay the same, and it can move within a long phase.
 - Use rounded percentages and keep the calculation internal. If scope, phase count, process, or remaining effort changes materially, update `T` and `P` with a short reason; do not keep a misleading value only so that it increases. Keep `T` and `P` through handoffs, resumed runs, and compaction.
-- Delegated agents do not report progress to the user; the main agent reports it from their results.
-- Report `100%` only when the completion conditions in [Finish](#finish) are met. At a blocker or an explicit session boundary, report the current estimate and the remaining work.
+- When the active host supports updating the current thread title (see [Host runtime adapters](references/host-runtimes/index.md)), also keep the current thread title prefixed with `[P%] ` (for example `[45%] <base title>`), replacing any existing leading `[N%] ` prefix without duplicating it or altering `<base title>`. Update it whenever `P` changes. Main agent only; if the host lacks a title-update control or the call fails, keep executing without blocking.
+- Delegated agents do not report progress to the user or rename threads; the main agent reports it from their results.
+- Report `100%` (and set `[100%] `) only when the completion conditions in [Finish](#finish) are met. At a blocker or an explicit session boundary, report the current estimate and the remaining work.
 
 ## Coordinate agents
 

@@ -55,7 +55,15 @@ If T3 tools are not listed, try `orchestrator_capabilities` once, loading deferr
 
 - Recurring draft-only routines run via T3 Code `/schedule` using local wall-clock cron expressions.
 
-## 5. Known limits
+## 5. Thread title progress prefix
+
+- **Tool:** Call `t3_thread_update` with `action: "rename"` and `title: "[P%] <base title>"` (omit `threadId` to target the current thread; load deferred T3 tools via `tool_search`/`tool_call` or the T3 host bridge as needed).
+- **Read and preserve `<base title>`:** Before the first rename (and after compaction or resume), read the current thread's title once via `t3_thread_list` (for example `statuses: ["running"], limit: 10`, matching `currentThreadId`; if absent, fetch `currentThreadId` via `t3_thread_read` with `limit: 1`). Strip any leading `^\[\d{1,3}%\]\s*` prefix to recover `<base title>`, then cache `<base title>` in context across subsequent updates.
+- **New-thread auto-title guard:** If the current title is empty, still a default placeholder (such as `"New thread"`), or `titleRegeneration` is active, avoid locking the placeholder—wait until the auto-generated title lands, or use a concise task-derived base title if none has appeared by the first transition.
+- **Update discipline:** Rename only when the rounded `P` changes, replacing any previous `[N%] ` prefix in place (never stack prefixes like `[45%] [60%] ...`). Set `[100%] <base title>` when completion conditions are met.
+- **Scope & resilience:** Main agent only—delegated children and subagents must never rename threads for progress. If `t3_thread_update` is unavailable or fails, continue executing and rely on in-message progress markers.
+
+## 6. Known limits
 
 - `delegate_task` and `task_status` return provider, model, and effort options, but do not expose a separate effective-mode field; verify returned provider, model, and effort against the selection.
 - Read-only review scope is an assignment rather than an enforced filesystem sandbox; rely on the shared pre/post target fingerprint check in `code-review/SKILL.md` and `external-runtime.md`.
