@@ -35,30 +35,30 @@
     "skillshare": {
       "source": "github.com/runkids/skillshare/skills/skillshare",
       "type": "github-subdir",
-      "installed_at": "2026-12-03T11:56:55.825005+11:00",
+      "installed_at": "2026-12-13T03:40:20.873021+11:00",
       "repo_url": "https://github.com/runkids/skillshare.git",
       "subdir": "skills/skillshare",
-      "version": "459cc4b",
-      "tree_hash": "9bfc53b37c8a8017c3d3b480c61a051bf68da1e2",
-      "commit": "459cc4b9e52829005c077b7e46e11f9882e9f9c8",
+      "version": "2d6ec4d",
+      "tree_hash": "6f18b352392d0be330494fab8d17ce74db7f23e7",
+      "commit": "2d6ec4d6839fdc7d2f5659e1bd0adcdece93a319",
       "file_hashes": {
-        "SKILL.md": "sha256:544c578d8fe962e1e8c23bf5ae813b200375f24705b3c99afb3933ee63d47e81",
-        "references/TROUBLESHOOTING.md": "sha256:6964001f3f1fcbaadf0daae7478724ffd12196c20c7b3762876385670660cd99",
+        "SKILL.md": "sha256:958a1b044f36ae7838c79e4d85f3cc1744cd4fc83719ecf86585b7fc8b346e72",
+        "references/TROUBLESHOOTING.md": "sha256:b77e0e5df65150659c09f440f5690269fa9167ee64c0176f7cc971e3ba1cb2b9",
         "references/audit-review.md": "sha256:8ce54d8440a56078da8d7a1849000ae985346c950de3c49164eab21049ff2924",
-        "references/audit.md": "sha256:d02da887bdc52a5656527400060fca9ccd3c9a409b8e92c79eb7eb3232398937",
-        "references/backup.md": "sha256:d794b66b18120cfaae0dcb3773031a08426895fd618d02393337a1eb57f98f6f",
-        "references/extras.md": "sha256:0845bb01f48b1ee6c91eee756319e301b224cec0f944b90dbee370934d0dbb57",
-        "references/hooks.md": "sha256:bec373f3ee9c10b81b0064d2f20ff7163d320917ee234c846eeb0e20db04d06c",
+        "references/audit.md": "sha256:ccd919883c202be50105160d47f9b9d0c5b09a0b0b75de305e291688be071782",
+        "references/backup.md": "sha256:38147eb71afb6563f05122aa84d123fe6c4cb751e825ab4d4e92e378b6cfb85b",
+        "references/extras.md": "sha256:6956854a58e667338edb4e471417b9251734745c08640f5b960f3a93960dec15",
+        "references/hooks.md": "sha256:bf9cd07084de91dfb418b5c65f95d2171df95363eacc755ed803b606eee6854b",
         "references/init.md": "sha256:bd5206d3f614c6c32b1c930cc07dd93fe893bb041838af12b612f17f55af78e3",
-        "references/install.md": "sha256:b7df23e7335337c4a78b4e2dd20a8eb0e1be75196d5d1f1d93a669b63abfe6a5",
+        "references/install.md": "sha256:dab737a19d14bdf46b5c706ae117a1e0a91855ef3b1173f1708e9280cbd2f912",
         "references/log.md": "sha256:f726e59328ac1cb367cd7d5eaa257149d7f56ef5c650d9e0f9c7a091c0f9c442",
-        "references/mcp.md": "sha256:848f29508bed3574044a05b2763c5df5af9a9ebc3db0c4023899fcbbb69426bd",
+        "references/mcp.md": "sha256:1ebd55fd4050c8ed6e44b38341d1640c9e41f004b639f091ef1e31a4c31da6b3",
         "references/memory-review.md": "sha256:e9fabed005f282c6702788bfe1a01aeca986184d48eadccf3ef0e9f4e465f5e3",
         "references/native-agents.md": "sha256:31b8b5255344310cf259dac99eff19e609ca3d6b99558e66a7cbe5033e2f02d4",
-        "references/plugins.md": "sha256:0c575449435b6ace6f9ef47d1340913ee3512820b06dcaa1186b5e0d3c4643d6",
-        "references/status.md": "sha256:c9e9086ecb35d68a5a95ad87d5c5f803412565372984c040024ae3544589dfd6",
-        "references/sync.md": "sha256:59c80f77226c0e45782291dbe5859f2ea082657502f08099a6b6408a08157a7c",
-        "references/targets.md": "sha256:f0b2db33056ee697402b3fbcc172379ab25490751237d0159168a56d6778613f",
+        "references/plugins.md": "sha256:d4c72d368bce8c0f5735374ccfddc116fa088e99265920da464732ed00fe5ac0",
+        "references/status.md": "sha256:e0bfb6459e72100af793d220a2672ebeaeca766b31c798f5ae0447e3666216d3",
+        "references/sync.md": "sha256:6feaeab8731bdf7dc0a68eef9b08b4c66c42d61dd7623c47ec0fd9afec417bd5",
+        "references/targets.md": "sha256:d5c443eb7dedbe60c641fdbe37731af5b52aa8617822708af73f5f46c8815c2b",
         "references/trash.md": "sha256:2c708df8e50b415b51713bddfbdb8ea95620e35ed49110946fcfcd0047c66945",
         "scripts/run.sh": "sha256:e434ebdb7d3ae0b37c00ddc36687bc975da9e766b8cb863f9aed9a624ebbdfa9"
       }
@@ -88,6 +88,12 @@
       "repo_url": "https://github.com/escape9th/x-post-reader.git",
       "skills": [
         "."
+      ]
+    },
+    {
+      "repo_url": "https://github.com/runkids/skillshare.git",
+      "skills": [
+        "skills/skillshare"
       ]
     }
   ]
