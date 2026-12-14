@@ -14,6 +14,19 @@
         "SKILL.md": "sha256:ad3b4ccbd2d43c3baae80a5b0d5aaad14becffb49fabccb6c93d61d44dcd6698"
       }
     },
+    "gemini-frontend-design": {
+      "source": "github.com/google-gemini/demolab/skills/gemini-frontend-design",
+      "type": "github-subdir",
+      "installed_at": "2026-12-15T01:48:53.331376+11:00",
+      "repo_url": "https://github.com/google-gemini/demolab.git",
+      "subdir": "skills/gemini-frontend-design",
+      "version": "482f4ef",
+      "tree_hash": "f7bc01bee43b2fc33251eb2dbf72d513e58cec70",
+      "commit": "482f4ef68d6faf4daca4443aca7a63d073f8f21d",
+      "file_hashes": {
+        "SKILL.md": "sha256:ddb259be8994bd83beaac0c70eaa0d199175c4b54e4200bed5b82c0ec1614e23"
+      }
+    },
     "petal-design": {
       "source": "github.com/petalframework/petal_components/skills/petal-design",
       "type": "github-subdir",
@@ -94,6 +107,14 @@
       "repo_url": "https://github.com/runkids/skillshare.git",
       "skills": [
         "skills/skillshare"
+      ]
+    },
+    {
+      "repo_url": "https://github.com/google-gemini/demolab.git",
+      "skills": [
+        "skills/deep-research",
+        "skills/gemini-frontend-design",
+        "skills/nano-banana-parallax"
       ]
     }
   ]
