@@ -10,7 +10,7 @@ For both one-shot reviews (`code-review`, `*-review`) and review loops (`code-re
 | -------- | ------ | ------ |
 | Codex    | Astra  | Sol    |
 | Claude   | Opus   | Fable  |
-| Gemini   | Neon   | Carbon |
+| Gemini   | Neon   | Helium |
 
 - **Review loops (`code-review-loop`, `*-review-loop`, `execute-plan`, and both `ship-plan` Stage 2 plan review and Stage 4 execution):** expand each two-pass provider into both families as parallel members of the **same combined external panel loop** (`code-review-loop`), alongside any other requested external reviewers. For example, `codex x 2` runs Codex Astra + Codex Sol in parallel; `claude and codex x 2` runs Claude Opus + Codex Astra + Codex Sol in parallel; `codex x2 & claude x2` runs Codex Astra + Codex Sol + Claude Opus + Claude Fable in parallel; `claude x 2, codex x 2, and grok` runs Claude Opus + Claude Fable + Codex Astra + Codex Sol + Grok in parallel. Track each provider/family pair as an independent panel reviewer (separate `blocked`, `open`, `broad coverage`, failure recovery, and resolved-model reporting), sharing that external stage's target-based `code-review-loop` round cap (**5 rounds** for code/implementation targets; **3 rounds** for planning or documentation targets).
 - **One-shot read-only reviews (`code-review` or `*-review`):** run both families in parallel against the same unchanged target (alongside any other requested reviewers) and deduplicate and merge findings.

@@ -20,7 +20,7 @@ Complete the full plan or resolved scope in one autonomous session, unless the a
 
 When resuming from a handoff file or [State packet](references/state-packet.md#resume-validation), restore its recorded `Selected review sequence & pending stages` (including explicit models, options, and two-pass families) verbatim and dispatch **only pending stages** from the saved checkpoint rather than re-parsing or replaying completed stages (unless the user explicitly changes the review sequence on resume). Otherwise resolve the execution review sequence under Reviewer selection (`code-review/references/reviewer-selection.md`, loop mode) and Two-pass review (`code-review/references/two-pass-review.md`). State the selected sequence briefly before implementation, and verify skill availability using the harness's available-skills list first (checking disk only if unlisted). Load a review loop's instructions only when its checkpoint starts. An external loop reads `code-review-loop` for shared mechanics; that does not add an internal loop.
 
-Examples: `/execute-plan` (internal), `/execute-plan codex` (Codex), `/execute-plan claude, codex, and grok` (one combined panel), `/execute-plan internal and claude` (internal, then Claude), `/execute-plan claude and codex x 2` (Opus + Astra + Sol combined panel), `/execute-plan gemini x 2` (Neon + Carbon combined panel).
+Examples: `/execute-plan` (internal), `/execute-plan codex` (Codex), `/execute-plan claude, codex, and grok` (one combined panel), `/execute-plan internal and claude` (internal, then Claude), `/execute-plan claude and codex x 2` (Opus + Astra + Sol combined panel), `/execute-plan gemini x 2` (Neon + Helium combined panel).
 
 ## Report progress
 
