@@ -12,11 +12,11 @@ Use this adapter when running inside T3 Code (verified per capability under [Hos
 ### Discovery, model resolution & effort mapping
 
 1. Call `orchestrator_capabilities` once per thread before the first `delegate_task` for live provider, model, and option IDs, and reuse that result across rounds and passes. Re-read only after a launch or model error, a user-named provider change, or with `search` set to the family or requested model name when the cached short list has no match (for example when `omittedModels` is nonzero) before declaring a model unavailable.
-2. Filter to enabled providers with `canRunChildTask: true` that support the required effort option (or, under `reviewer-settings.md`'s Gemini no-effort-option exception, the enabled native Gemini provider when no candidate for the resolved Gemini family exposes an effort option). For an internal delegated review, target the current session's provider (`inheritedProviderInstanceId`).
-3. Set `target.providerInstanceId`, `target.model`, and the effort option in `target.options` explicitly — provider defaults differ and parent effort does not carry across providers or models, so never omit the effort option whenever the resolved model exposes one:
+2. Filter to enabled providers with `canRunChildTask: true` that support the required effort option. For an internal delegated review, target the current session's provider (`inheritedProviderInstanceId`).
+3. Set `target.providerInstanceId`, `target.model`, and the effort option in `target.options` explicitly — provider defaults differ and parent effort does not carry across providers or models, so never omit the effort option:
    - **Codex and Grok:** `reasoningEffort`
    - **Claude:** `effort`
-   - **Gemini (Antigravity):** `thought_level` — select the enabled native Gemini provider (such as `antigravity`) that supports `thought_level` rather than an ACP proxy that lacks it. For default review effort (not an explicit user-requested effort option), if the resolved Gemini model on that provider exposes no effort option in `orchestrator_capabilities` (such as `gemini-helium`), omit `thought_level`, verify provider and model, and report effort as `not exposed` per `reviewer-settings.md`.
+   - **Gemini (Antigravity):** `thought_level` — select the enabled provider that exposes the Gemini model and supports `thought_level` (such as `antigravity`), rather than an ACP proxy that lacks `thought_level`.
 4. Do not change the main session or ambient configuration.
 
 ### Launch, isolation & idempotency
@@ -31,7 +31,7 @@ Use this adapter when running inside T3 Code (verified per capability under [Hos
 - **Host-orchestrated delegate waits (T3 runtime wins):** Use async completion delivery or a yielding wait on the same task, following the task's returned `next` instructions. Do not poll a running task with `task_status` before completion wakes you or on an ordinary wait timeout; call `task_status` only after completion delivery or when reconciling an interrupted or uncertain launch. A wait timeout does not cancel the task, and a task that waits for its children is still active. Cancel only owned work, and confirm it stopped before launching a replacement.
 - **Shell & background command waits (distinct from delegates):** Delegate wait rules above do not replace command deadlines. Bound non-daemon shell and background commands with a process-terminating tool timeout or `timeout -k <grace> <duration>` (without `--foreground`, or `timeout -s KILL <duration>` for shell pipelines/subshells that spawn children), pairing wakeup-only timers such as `NotificationTimeoutSeconds` with `timeout -k` / `-s KILL` so stalled commands terminate cleanly.
 - Answer child questions from existing authority and scope; do not add routine approval handoffs.
-- Read the completed `summary` of the original task, not progress output or another run. Verify the returned provider, model, and effort (or report effort as `not exposed` when omitted under `reviewer-settings.md`'s Gemini exception) against the selection. T3 completion alone does not prove the target is clean. Read-only scope is an assignment, not a filesystem sandbox — apply the shared pre/post target fingerprint check in `external-runtime.md` and report independence and limits accurately.
+- Read the completed `summary` of the original task, not progress output or another run. Verify the returned provider, model, and effort against the selection. T3 completion alone does not prove the target is clean. Read-only scope is an assignment, not a filesystem sandbox — apply the shared pre/post target fingerprint check in `external-runtime.md` and report independence and limits accurately.
 
 ### Tool transport & bridge
 
