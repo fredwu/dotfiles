@@ -40,6 +40,7 @@ ensure_claude_settings_reconciled() {
   local claude_dir=${1:-"$HOME/.claude"}
   local settings="$claude_dir/settings.json"
   local hook_path="$claude_dir/hooks/pre-tool-guard.sh"
+  local progress_hook_path="$claude_dir/hooks/t3-progress-title-sync.sh"
   local common_env="$DOTFILES_ROOT/ai/shared/agent-env-common.sh"
 
   if ! command -v python3 >/dev/null 2>&1; then
@@ -47,16 +48,24 @@ ensure_claude_settings_reconciled() {
     return 2
   fi
 
-  python3 - "$settings" "$hook_path" "$common_env" <<'PY'
-import json, os, re, shlex, sys
+  python3 - "$settings" "$hook_path" "$progress_hook_path" "$common_env" <<'PY'
+import json, os, re, shlex, stat, sys, tempfile
 
-settings_path, hook_path, common_path = sys.argv[1], sys.argv[2], sys.argv[3]
+settings_path, hook_path, progress_hook_path, common_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 hook_cmd = f"{shlex.quote(hook_path)} --harness claude"
 legacy_cmds = {
     hook_cmd,
     shlex.quote(hook_path),
     f"'{hook_path}'",
     hook_path,
+}
+progress_cmd = f"{shlex.quote(progress_hook_path)} --harness claude"
+progress_legacy_cmds = {
+    progress_cmd,
+    f"'{progress_hook_path}' --harness claude",
+    shlex.quote(progress_hook_path),
+    f"'{progress_hook_path}'",
+    progress_hook_path,
 }
 
 export_re = re.compile(r"^export\s+([A-Z0-9_]+)='([^']*)'\s*$")
@@ -85,14 +94,46 @@ if os.path.exists(settings_path):
         sys.exit(2)
 
 # Validate both hooks and env structures BEFORE mutating or writing anything.
-hooks = data.get("hooks")
-if hooks is not None and not isinstance(hooks, dict):
-    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks' is not a JSON object; skipping Claude settings reconciliation\n")
-    sys.exit(2)
-pre_list = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
-if pre_list is not None and not isinstance(pre_list, list):
-    sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse' is not a JSON list; skipping Claude settings reconciliation\n")
-    sys.exit(2)
+if "hooks" in data:
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict):
+        sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks' is not a JSON object; skipping Claude settings reconciliation\n")
+        sys.exit(2)
+else:
+    hooks = None
+
+if hooks is not None and "PreToolUse" in hooks:
+    pre_list = hooks["PreToolUse"]
+    if not isinstance(pre_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse' is not a JSON list; skipping Claude settings reconciliation\n")
+        sys.exit(2)
+    for entry in pre_list:
+        if not isinstance(entry, dict) or "hooks" not in entry or not isinstance(entry["hooks"], list):
+            sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse' contains an invalid entry; skipping Claude settings reconciliation\n")
+            sys.exit(2)
+        for h in entry["hooks"]:
+            if not isinstance(h, dict):
+                sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.PreToolUse[].hooks' contains a non-object handler; skipping Claude settings reconciliation\n")
+                sys.exit(2)
+else:
+    pre_list = None
+
+if hooks is not None and "Stop" in hooks:
+    stop_list = hooks["Stop"]
+    if not isinstance(stop_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.Stop' is not a JSON list; skipping Claude settings reconciliation\n")
+        sys.exit(2)
+    for entry in stop_list:
+        if not isinstance(entry, dict) or "hooks" not in entry or not isinstance(entry["hooks"], list):
+            sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.Stop' contains an invalid entry; skipping Claude settings reconciliation\n")
+            sys.exit(2)
+        for h in entry["hooks"]:
+            if not isinstance(h, dict):
+                sys.stderr.write(f"[dotfiles] warning: {settings_path} 'hooks.Stop[].hooks' contains a non-object handler; skipping Claude settings reconciliation\n")
+                sys.exit(2)
+else:
+    stop_list = None
+
 env_obj = data.get("env")
 if env_obj is not None and not isinstance(env_obj, dict):
     sys.stderr.write(f"[dotfiles] warning: {settings_path} 'env' is not a JSON object; skipping Claude settings reconciliation\n")
@@ -106,6 +147,10 @@ if hooks is None:
 if pre_list is None:
     pre_list = []
     hooks["PreToolUse"] = pre_list
+    changed = True
+if stop_list is None:
+    stop_list = []
+    hooks["Stop"] = stop_list
     changed = True
 
 found = False
@@ -138,6 +183,34 @@ if not found:
     })
     changed = True
 
+progress_found = False
+for entry in stop_list:
+    if isinstance(entry, dict):
+        for h in entry.get("hooks", []):
+            if isinstance(h, dict) and str(h.get("command", "")).strip() in progress_legacy_cmds:
+                progress_found = True
+                if h.get("type") != "command":
+                    h["type"] = "command"
+                    changed = True
+                if h.get("command") != progress_cmd:
+                    h["command"] = progress_cmd
+                    changed = True
+                if "timeout" not in h:
+                    h["timeout"] = 10
+                    changed = True
+
+if not progress_found:
+    stop_list.append({
+        "hooks": [
+            {
+                "type": "command",
+                "command": progress_cmd,
+                "timeout": 10,
+            }
+        ],
+    })
+    changed = True
+
 if managed_env:
     if env_obj is None:
         env_obj = {}
@@ -149,10 +222,25 @@ if managed_env:
             changed = True
 
 if changed:
-    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-    with open(settings_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    target_path = os.path.realpath(settings_path) if os.path.islink(settings_path) else settings_path
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    orig_mode = stat.S_IMODE(os.stat(target_path).st_mode) if os.path.exists(target_path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 PY
 }
 
@@ -166,7 +254,7 @@ ensure_gemini_pre_tool_guard_registered() {
   fi
 
   python3 - "$settings" "$hook_path" <<'PY'
-import json, os, shlex, sys
+import json, os, shlex, stat, sys, tempfile
 
 settings_path, hook_path = sys.argv[1], sys.argv[2]
 hook_cmd = f"{shlex.quote(hook_path)} --harness gemini"
@@ -240,26 +328,42 @@ if not found:
     changed = True
 
 if changed:
-    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-    with open(settings_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    target_path = os.path.realpath(settings_path) if os.path.islink(settings_path) else settings_path
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    orig_mode = stat.S_IMODE(os.stat(target_path).st_mode) if os.path.exists(target_path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 PY
 }
 
 ensure_antigravity_pre_tool_guard_registered() {
   local hooks_file="$HOME/.gemini/config/hooks.json"
   local hook_path="$HOME/.gemini/hooks/pre-tool-guard.sh"
+  local progress_hook_path="$HOME/.gemini/hooks/t3-progress-title-sync.sh"
 
   if ! command -v python3 >/dev/null 2>&1; then
     warn "python3 not found; skipping Antigravity hook registration at $hooks_file"
     return 2
   fi
 
-  python3 - "$hooks_file" "$hook_path" <<'PY'
+  python3 - "$hooks_file" "$hook_path" "$progress_hook_path" <<'PY'
 import json, os, re, shlex, stat, sys, tempfile
 
-hooks_path, hook_path = sys.argv[1], sys.argv[2]
+hooks_path, hook_path, progress_hook_path = sys.argv[1], sys.argv[2], sys.argv[3]
 hook_cmd = f"{shlex.quote(hook_path)} --harness antigravity"
 managed_cmds = {
     hook_cmd,
@@ -267,6 +371,14 @@ managed_cmds = {
     shlex.quote(hook_path),
     f"'{hook_path}'",
     hook_path,
+}
+progress_cmd = f"{shlex.quote(progress_hook_path)} --harness antigravity"
+progress_managed_cmds = {
+    progress_cmd,
+    f"'{progress_hook_path}' --harness antigravity",
+    shlex.quote(progress_hook_path),
+    f"'{progress_hook_path}'",
+    progress_hook_path,
 }
 
 data = {}
@@ -317,6 +429,31 @@ if guard_entry is not None and "PreToolUse" in guard_entry:
 else:
     pre_list = None
 
+# Validate existing "t3-progress-title-sync" schema strictly before mutating or writing.
+if "t3-progress-title-sync" in data:
+    sync_entry = data["t3-progress-title-sync"]
+    if not isinstance(sync_entry, dict):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync' is not a JSON object; skipping Antigravity hook registration\n")
+        sys.exit(2)
+else:
+    sync_entry = None
+
+if sync_entry is not None and "enabled" in sync_entry and not isinstance(sync_entry["enabled"], bool):
+    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.enabled' is not a boolean; skipping Antigravity hook registration\n")
+    sys.exit(2)
+
+if sync_entry is not None and "Stop" in sync_entry:
+    sync_stop_list = sync_entry["Stop"]
+    if not isinstance(sync_stop_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.Stop' is not a JSON list; skipping Antigravity hook registration\n")
+        sys.exit(2)
+    for h in sync_stop_list:
+        if not isinstance(h, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.Stop' contains a non-object handler; skipping Antigravity hook registration\n")
+            sys.exit(2)
+else:
+    sync_stop_list = None
+
 changed = False
 if guard_entry is None:
     guard_entry = {}
@@ -325,6 +462,14 @@ if guard_entry is None:
 if pre_list is None:
     pre_list = []
     guard_entry["PreToolUse"] = pre_list
+    changed = True
+if sync_entry is None:
+    sync_entry = {}
+    data["t3-progress-title-sync"] = sync_entry
+    changed = True
+if sync_stop_list is None:
+    sync_stop_list = []
+    sync_entry["Stop"] = sync_stop_list
     changed = True
 
 # Antigravity hook timeouts are in seconds (default 30s); keep >= 10s so the 7s guard
@@ -370,6 +515,29 @@ if not found:
     })
     changed = True
 
+sync_found = False
+for h in sync_stop_list:
+    if str(h.get("command", "")).strip() in progress_managed_cmds:
+        sync_found = True
+        if h.get("type") != "command":
+            h["type"] = "command"
+            changed = True
+        if h.get("command") != progress_cmd:
+            h["command"] = progress_cmd
+            changed = True
+        cur_to = h.get("timeout")
+        if not isinstance(cur_to, int) or isinstance(cur_to, bool) or cur_to < AGY_TIMEOUT_SEC:
+            h["timeout"] = AGY_TIMEOUT_SEC
+            changed = True
+
+if not sync_found:
+    sync_stop_list.append({
+        "type": "command",
+        "command": progress_cmd,
+        "timeout": AGY_TIMEOUT_SEC,
+    })
+    changed = True
+
 if changed:
     target_path = os.path.realpath(hooks_path) if os.path.islink(hooks_path) else hooks_path
     parent_dir = os.path.dirname(target_path)
@@ -393,23 +561,160 @@ if changed:
 PY
 }
 
+ensure_t3_antigravity_progress_sync_registered() {
+  local t3_home="${T3CODE_HOME:-$HOME/.t3}"
+  local agy_profiles_dir="$t3_home/userdata/providers/antigravity"
+  local progress_hook_path="$HOME/.gemini/hooks/t3-progress-title-sync.sh"
+  local status=0
+  local cfg_dir
+
+  if [[ ! -d "$agy_profiles_dir" ]]; then
+    return 0
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipping T3 Antigravity profile hook registration under $agy_profiles_dir"
+    return 2
+  fi
+
+  for cfg_dir in "$agy_profiles_dir"/*/config; do
+    [[ -d "$cfg_dir" ]] || continue
+    python3 - "$cfg_dir/hooks.json" "$progress_hook_path" <<'PY' || status=1
+import json, os, shlex, stat, sys, tempfile
+
+hooks_path, progress_hook_path = sys.argv[1], sys.argv[2]
+progress_cmd = f"{shlex.quote(progress_hook_path)} --harness antigravity"
+progress_managed_cmds = {
+    progress_cmd,
+    f"'{progress_hook_path}' --harness antigravity",
+    shlex.quote(progress_hook_path),
+    f"'{progress_hook_path}'",
+    progress_hook_path,
+}
+AGY_TIMEOUT_SEC = 10
+
+data = {}
+if os.path.exists(hooks_path):
+    try:
+        with open(hooks_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} is not a JSON object; skipping T3 Antigravity hook registration\n")
+            sys.exit(2)
+        data = loaded
+    except Exception as exc:
+        sys.stderr.write(f"[dotfiles] warning: could not parse {hooks_path} ({exc}); skipping T3 Antigravity hook registration\n")
+        sys.exit(2)
+
+if "t3-progress-title-sync" in data:
+    sync_entry = data["t3-progress-title-sync"]
+    if not isinstance(sync_entry, dict):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync' is not a JSON object; skipping T3 Antigravity hook registration\n")
+        sys.exit(2)
+else:
+    sync_entry = None
+
+if sync_entry is not None and "enabled" in sync_entry and not isinstance(sync_entry["enabled"], bool):
+    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.enabled' is not a boolean; skipping T3 Antigravity hook registration\n")
+    sys.exit(2)
+
+if sync_entry is not None and "Stop" in sync_entry:
+    sync_stop_list = sync_entry["Stop"]
+    if not isinstance(sync_stop_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.Stop' is not a JSON list; skipping T3 Antigravity hook registration\n")
+        sys.exit(2)
+    for h in sync_stop_list:
+        if not isinstance(h, dict):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 't3-progress-title-sync.Stop' contains a non-object handler; skipping T3 Antigravity hook registration\n")
+            sys.exit(2)
+else:
+    sync_stop_list = None
+
+changed = False
+if sync_entry is None:
+    sync_entry = {}
+    data["t3-progress-title-sync"] = sync_entry
+    changed = True
+if sync_stop_list is None:
+    sync_stop_list = []
+    sync_entry["Stop"] = sync_stop_list
+    changed = True
+
+sync_found = False
+for h in sync_stop_list:
+    if str(h.get("command", "")).strip() in progress_managed_cmds:
+        sync_found = True
+        if h.get("type") != "command":
+            h["type"] = "command"
+            changed = True
+        if h.get("command") != progress_cmd:
+            h["command"] = progress_cmd
+            changed = True
+        cur_to = h.get("timeout")
+        if not isinstance(cur_to, int) or isinstance(cur_to, bool) or cur_to < AGY_TIMEOUT_SEC:
+            h["timeout"] = AGY_TIMEOUT_SEC
+            changed = True
+
+if not sync_found:
+    sync_stop_list.append({
+        "type": "command",
+        "command": progress_cmd,
+        "timeout": AGY_TIMEOUT_SEC,
+    })
+    changed = True
+
+if changed:
+    target_path = os.path.realpath(hooks_path) if os.path.islink(hooks_path) else hooks_path
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    orig_mode = stat.S_IMODE(os.stat(target_path).st_mode) if os.path.exists(target_path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(prefix=".hooks.json.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+PY
+  done
+
+  return "$status"
+}
+
 ensure_codex_pre_tool_guard_registered() {
   local hooks_path="$HOME/.codex/hooks.json"
   local hook_path="$HOME/.codex/hooks/pre-tool-guard.sh"
+  local progress_hook_path="$HOME/.codex/hooks/t3-progress-title-sync.sh"
 
   if ! command -v python3 >/dev/null 2>&1; then
     warn "python3 not found; skipping Codex hook registration at $hooks_path"
     return 2
   fi
 
-  python3 - "$hooks_path" "$hook_path" <<'PY'
-import json, os, shlex, sys
+  python3 - "$hooks_path" "$hook_path" "$progress_hook_path" <<'PY'
+import json, os, shlex, stat, sys, tempfile
 
-hooks_path, hook_path = sys.argv[1], sys.argv[2]
+hooks_path, hook_path, progress_hook_path = sys.argv[1], sys.argv[2], sys.argv[3]
 hook_cmd = f"{shlex.quote(hook_path)} --harness codex"
 managed_cmds = {
     hook_cmd,
     f"'{hook_path}' --harness codex",
+}
+progress_cmd = f"{shlex.quote(progress_hook_path)} --harness codex"
+progress_managed_cmds = {
+    progress_cmd,
+    f"'{progress_hook_path}' --harness codex",
+    shlex.quote(progress_hook_path),
+    f"'{progress_hook_path}'",
+    progress_hook_path,
 }
 
 data = {}
@@ -425,14 +730,45 @@ if os.path.exists(hooks_path):
         sys.stderr.write(f"[dotfiles] warning: could not parse {hooks_path} ({exc}); skipping Codex pre-tool-guard hook registration\n")
         sys.exit(2)
 
-hooks = data.get("hooks")
-if hooks is not None and not isinstance(hooks, dict):
-    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks' is not a JSON object; skipping Codex pre-tool-guard hook registration\n")
-    sys.exit(2)
-pre_list = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
-if pre_list is not None and not isinstance(pre_list, list):
-    sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.PreToolUse' is not a JSON list; skipping Codex pre-tool-guard hook registration\n")
-    sys.exit(2)
+if "hooks" in data:
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks' is not a JSON object; skipping Codex pre-tool-guard hook registration\n")
+        sys.exit(2)
+else:
+    hooks = None
+
+if hooks is not None and "PreToolUse" in hooks:
+    pre_list = hooks["PreToolUse"]
+    if not isinstance(pre_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.PreToolUse' is not a JSON list; skipping Codex pre-tool-guard hook registration\n")
+        sys.exit(2)
+    for entry in pre_list:
+        if not isinstance(entry, dict) or "hooks" not in entry or not isinstance(entry["hooks"], list):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.PreToolUse' contains an invalid entry; skipping Codex hook registration\n")
+            sys.exit(2)
+        for h in entry["hooks"]:
+            if not isinstance(h, dict):
+                sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.PreToolUse[].hooks' contains a non-object handler; skipping Codex hook registration\n")
+                sys.exit(2)
+else:
+    pre_list = None
+
+if hooks is not None and "Stop" in hooks:
+    stop_list = hooks["Stop"]
+    if not isinstance(stop_list, list):
+        sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.Stop' is not a JSON list; skipping Codex hook registration\n")
+        sys.exit(2)
+    for entry in stop_list:
+        if not isinstance(entry, dict) or "hooks" not in entry or not isinstance(entry["hooks"], list):
+            sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.Stop' contains an invalid entry; skipping Codex hook registration\n")
+            sys.exit(2)
+        for h in entry["hooks"]:
+            if not isinstance(h, dict):
+                sys.stderr.write(f"[dotfiles] warning: {hooks_path} 'hooks.Stop[].hooks' contains a non-object handler; skipping Codex hook registration\n")
+                sys.exit(2)
+else:
+    stop_list = None
 
 changed = False
 if hooks is None:
@@ -442,6 +778,10 @@ if hooks is None:
 if pre_list is None:
     pre_list = []
     hooks["PreToolUse"] = pre_list
+    changed = True
+if stop_list is None:
+    stop_list = []
+    hooks["Stop"] = stop_list
     changed = True
 
 found = False
@@ -471,11 +811,54 @@ if not found:
     })
     changed = True
 
+progress_found = False
+for entry in stop_list:
+    if isinstance(entry, dict):
+        for h in entry.get("hooks", []):
+            if isinstance(h, dict) and str(h.get("command", "")).strip() in progress_managed_cmds:
+                progress_found = True
+                if h.get("type") != "command":
+                    h["type"] = "command"
+                    changed = True
+                if h.get("command") != progress_cmd:
+                    h["command"] = progress_cmd
+                    changed = True
+                if "timeout" not in h:
+                    h["timeout"] = 10
+                    changed = True
+
+if not progress_found:
+    stop_list.append({
+        "hooks": [
+            {
+                "type": "command",
+                "command": progress_cmd,
+                "timeout": 10,
+            }
+        ],
+    })
+    changed = True
+
 if changed:
-    os.makedirs(os.path.dirname(hooks_path), exist_ok=True)
-    with open(hooks_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    target_path = os.path.realpath(hooks_path) if os.path.islink(hooks_path) else hooks_path
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    orig_mode = stat.S_IMODE(os.stat(target_path).st_mode) if os.path.exists(target_path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(prefix=".hooks.json.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 PY
 }
 
@@ -841,7 +1224,8 @@ install_ai_links() {
   ensure_symlink "$DOTFILES_ROOT/ai/shared/cua-driver-prefs.md" "$config_home/ai/cua-driver-prefs.md" || reconcile_status=1
 
   if [[ "$claude_ok" -eq 1 ]]; then
-    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude/hooks/pre-tool-guard.sh"; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude/hooks/pre-tool-guard.sh" \
+      && ensure_symlink "$DOTFILES_ROOT/ai/hooks/t3-progress-title-sync.sh" "$HOME/.claude/hooks/t3-progress-title-sync.sh"; then
       ensure_claude_settings_reconciled "$HOME/.claude" || reconcile_status=1
     else
       reconcile_status=1
@@ -851,7 +1235,8 @@ install_ai_links() {
   if [[ -d "$HOME/.claude-gamma" ]]; then
     if [[ "$claude_ok" -eq 0 && "$HOME/.claude-gamma" -ef "$HOME/.claude" ]]; then
       reconcile_status=1
-    elif ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude-gamma/hooks/pre-tool-guard.sh"; then
+    elif ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.claude-gamma/hooks/pre-tool-guard.sh" \
+      && ensure_symlink "$DOTFILES_ROOT/ai/hooks/t3-progress-title-sync.sh" "$HOME/.claude-gamma/hooks/t3-progress-title-sync.sh"; then
       ensure_claude_settings_reconciled "$HOME/.claude-gamma" || reconcile_status=1
     else
       reconcile_status=1
@@ -859,16 +1244,19 @@ install_ai_links() {
   fi
 
   if [[ "$gemini_ok" -eq 1 ]]; then
-    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.gemini/hooks/pre-tool-guard.sh"; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.gemini/hooks/pre-tool-guard.sh" \
+      && ensure_symlink "$DOTFILES_ROOT/ai/hooks/t3-progress-title-sync.sh" "$HOME/.gemini/hooks/t3-progress-title-sync.sh"; then
       ensure_gemini_pre_tool_guard_registered || reconcile_status=1
       ensure_antigravity_pre_tool_guard_registered || reconcile_status=1
+      ensure_t3_antigravity_progress_sync_registered || reconcile_status=1
     else
       reconcile_status=1
     fi
   fi
 
   if [[ "$codex_ok" -eq 1 ]]; then
-    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.codex/hooks/pre-tool-guard.sh"; then
+    if ensure_symlink "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh" "$HOME/.codex/hooks/pre-tool-guard.sh" \
+      && ensure_symlink "$DOTFILES_ROOT/ai/hooks/t3-progress-title-sync.sh" "$HOME/.codex/hooks/t3-progress-title-sync.sh"; then
       ensure_codex_pre_tool_guard_registered || reconcile_status=1
     else
       reconcile_status=1

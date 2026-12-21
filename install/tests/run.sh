@@ -10,6 +10,7 @@ TEST_ROOT="$(
   pwd -P
 )"
 TESTS_RUN=0
+unset T3CODE_HOME
 export SKILLSHARE_TEST_REAL_HOME="${SKILLSHARE_TEST_REAL_HOME:-$HOME}"
 TEST_SUITE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles suite.XXXXXX")
 trap 'rm -rf "$TEST_SUITE_ROOT"' EXIT
@@ -64,7 +65,7 @@ new_home() {
   export XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state"
   export XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
   export SKILLSHARE_CONFIG="$XDG_CONFIG_HOME/skillshare/config.yaml"
-  unset CLAUDE_CONFIG_DIR CODEX_HOME OPENCODE_CONFIG_DIR PI_CODING_AGENT_DIR GROK_HOME NODE_OPTIONS
+  unset CLAUDE_CONFIG_DIR CODEX_HOME OPENCODE_CONFIG_DIR PI_CODING_AGENT_DIR GROK_HOME T3CODE_HOME NODE_OPTIONS
   DOTFILES_BACKUP_ROOT="$HOME/backups"
   BACKUP_SESSION_DIR=
   LAST_ARCHIVED_PATH=
@@ -401,6 +402,7 @@ test_repository_path_with_spaces() {
   printf 'cua prefs\n' > "$DOTFILES_ROOT/ai/shared/cua-driver-prefs.md"
   cp "$source_root/ai/shared/agent-env-common.sh" "$source_root/ai/shared/agent-env-editors.sh" "$DOTFILES_ROOT/ai/shared/"
   printf '#!/usr/bin/env python3\n' > "$DOTFILES_ROOT/ai/hooks/pre-tool-guard.sh"
+  printf '#!/bin/sh\n' > "$DOTFILES_ROOT/ai/hooks/t3-progress-title-sync.sh"
   cp -R "$source_root/templates" "$DOTFILES_ROOT/"
   cp "$source_root/zsh/custom.example" "$DOTFILES_ROOT/zsh/custom.example"
 
@@ -1067,11 +1069,14 @@ assert c_env["BASH_DEFAULT_TIMEOUT_MS"] == "90000", c_env
 assert "EDITOR" not in c_env and "VISUAL" not in c_env and "GIT_SSH_COMMAND" not in c_env, c_env
 for k, v in common.items():
     assert c_env[k] == v and isinstance(c_env[k], str), (k, c_env.get(k))
-# Orca hook preserved alongside pre-tool-guard --harness claude
+# Orca hook preserved alongside pre-tool-guard --harness claude and Stop t3-progress-title-sync
 matchers = [e.get("matcher") for e in claude["hooks"]["PreToolUse"]]
 assert "*" in matchers and "Bash" in matchers, matchers
 claude_guard_cmds = [h.get("command", "") for e in claude["hooks"]["PreToolUse"] for h in e.get("hooks", []) if "pre-tool-guard.sh" in h.get("command", "")]
 assert len(claude_guard_cmds) == 1 and "--harness claude" in claude_guard_cmds[0], claude_guard_cmds
+claude_stop_cmds = [h.get("command", "") for e in claude["hooks"]["Stop"] for h in e.get("hooks", []) if "t3-progress-title-sync.sh" in h.get("command", "")]
+assert len(claude_stop_cmds) == 1 and "--harness claude" in claude_stop_cmds[0], claude_stop_cmds
+assert os.path.islink(os.path.join(home, ".claude/hooks/t3-progress-title-sync.sh"))
 
 # Gemini hook preserves rtk-hook-gemini.sh, migrates 10ms -> 10000ms, and adds --harness gemini
 with open(os.path.join(home, ".gemini/settings.json"), "r", encoding="utf-8") as f:
@@ -1082,7 +1087,7 @@ gem_guard = [h for h in gem_hooks if "pre-tool-guard.sh" in h.get("command", "")
 assert len(gem_guard) == 1 and gem_guard[0]["timeout"] == 10000, gem_guard
 assert os.path.islink(os.path.join(home, ".gemini/hooks/pre-tool-guard.sh"))
 
-# Antigravity hooks.json preserves orca-status and adds named pre-tool-guard for run_command with seconds timeout
+# Antigravity hooks.json preserves orca-status and adds named pre-tool-guard + t3-progress-title-sync with seconds timeout
 with open(os.path.join(home, ".gemini/config/hooks.json"), "r", encoding="utf-8") as f:
     agy_hooks = json.load(f)
 assert agy_hooks["orca-status"]["PreToolUse"][0]["hooks"][0]["command"] == "echo orca-agy", agy_hooks
@@ -1090,8 +1095,11 @@ agy_pre = agy_hooks["pre-tool-guard"]["PreToolUse"]
 assert len(agy_pre) == 1 and agy_pre[0]["matcher"] == "run_command", agy_pre
 agy_cmd = agy_pre[0]["hooks"][0]
 assert agy_cmd["type"] == "command" and "--harness antigravity" in agy_cmd["command"] and agy_cmd["timeout"] == 10, agy_cmd
+agy_sync = agy_hooks["t3-progress-title-sync"]["Stop"]
+assert len(agy_sync) == 1 and agy_sync[0]["type"] == "command" and "--harness antigravity" in agy_sync[0]["command"] and agy_sync[0]["timeout"] == 10, agy_sync
+assert os.path.islink(os.path.join(home, ".gemini/hooks/t3-progress-title-sync.sh"))
 
-# Codex hooks.json keeps Orca at index 0, preserves unrelated Edit wrapper at index 1, and appends Bash guard at trailing index 2
+# Codex hooks.json keeps Orca at index 0, preserves unrelated Edit wrapper at index 1, appends Bash guard at trailing index 2, and adds Stop progress sync
 with open(os.path.join(home, ".codex/hooks.json"), "r", encoding="utf-8") as f:
     codex_hooks = json.load(f)
 cpre = codex_hooks["hooks"]["PreToolUse"]
@@ -1099,7 +1107,10 @@ assert len(cpre) == 3, cpre
 assert cpre[0]["hooks"][0]["command"] == "echo orca-codex", cpre[0]
 assert cpre[1]["matcher"] == "Edit" and cpre[1]["hooks"][0]["command"] == "my-wrapper pre-tool-guard.sh", cpre[1]
 assert cpre[2]["matcher"] == "Bash" and "--harness codex" in cpre[2]["hooks"][0]["command"], cpre[2]
+cstop = [h.get("command", "") for e in codex_hooks["hooks"]["Stop"] for h in e.get("hooks", []) if "t3-progress-title-sync.sh" in h.get("command", "")]
+assert len(cstop) == 1 and "--harness codex" in cstop[0], cstop
 assert os.path.islink(os.path.join(home, ".codex/hooks/pre-tool-guard.sh"))
+assert os.path.islink(os.path.join(home, ".codex/hooks/t3-progress-title-sync.sh"))
 
 codex_text = open(os.path.join(home, ".codex/config.toml"), "r", encoding="utf-8", newline="").read()
 assert "# Top comment preserved\r\n" in codex_text
@@ -1152,6 +1163,7 @@ PY
   printf '# shared\n' > "$fake_root/ai/shared/AGENTS.md"
   printf '# prefs\n' > "$fake_root/ai/shared/cua-driver-prefs.md"
   printf '#!/bin/sh\n' > "$fake_root/ai/hooks/pre-tool-guard.sh"
+  printf '#!/bin/sh\n' > "$fake_root/ai/hooks/t3-progress-title-sync.sh"
   ln -s "$fake_root/ai/claude" "$ai_fail_home/.claude"
   ln -s "$ai_fail_home/.claude" "$ai_fail_home/.claude-gamma"
   ln -s "$fake_root/ai/codex" "$ai_fail_home/.codex"
@@ -1179,6 +1191,18 @@ PY
   # Verify malformed JSON and invalid-schema Antigravity hooks.json fail independently in a clean HOME and stay untouched
   local agy_home="$TEST_SUITE_ROOT/agy-isolated-home"
   mkdir -p "$agy_home/.gemini/config"
+  mkdir -p "$agy_home/.t3/userdata/providers/antigravity/profile-a/config" \
+           "$agy_home/.t3/userdata/providers/antigravity/profile-b/config"
+  cat > "$agy_home/.t3/userdata/providers/antigravity/profile-a/config/hooks.json" <<'JSON'
+{
+  "custom-hook": {
+    "Stop": [
+      {"type": "command", "command": "echo custom-t3-profile", "timeout": 10}
+    ]
+  }
+}
+JSON
+  chmod 600 "$agy_home/.t3/userdata/providers/antigravity/profile-a/config/hooks.json"
   (
     HOME="$agy_home"
     XDG_CONFIG_HOME="$agy_home/xdg"
@@ -1208,7 +1232,11 @@ PY
       '{"pre-tool-guard": {"PreToolUse": [{"matcher": 123, "hooks": []}]}}' \
       '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command"}]}}' \
       '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": "bad"}]}}' \
-      '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [123]}]}}'; do
+      '{"pre-tool-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [123]}]}}' \
+      '{"t3-progress-title-sync": null}' \
+      '{"t3-progress-title-sync": {"enabled": "no", "Stop": []}}' \
+      '{"t3-progress-title-sync": {"Stop": {}}}' \
+      '{"t3-progress-title-sync": {"Stop": [123]}}'; do
       printf '%s\n' "$bad_payload" > "$HOME/.gemini/config/hooks.json"
       if install_dotfiles > "$HOME/bad-agy-schema.out" 2>&1; then
         fail "install_dotfiles should return non-zero for invalid Antigravity schema: $bad_payload"
@@ -1234,9 +1262,9 @@ PY
 JSON
     chmod 600 "$HOME/.gemini/config/hooks.json"
     install_dotfiles >/dev/null
-    python3 - "$HOME/.gemini/config/hooks.json" <<'PY'
+    python3 - "$HOME/.gemini/config/hooks.json" "$HOME/.t3/userdata/providers/antigravity/profile-a/config/hooks.json" "$HOME/.t3/userdata/providers/antigravity/profile-b/config/hooks.json" <<'PY'
 import json, os, stat, sys
-p = sys.argv[1]
+p, pa, pb = sys.argv[1], sys.argv[2], sys.argv[3]
 assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, oct(os.stat(p).st_mode)
 d = json.load(open(p))
 g = d["pre-tool-guard"]
@@ -1244,7 +1272,75 @@ assert g["enabled"] is False, g
 assert len(g["PreToolUse"]) == 1 and g["PreToolUse"][0]["matcher"] == "*", g
 h = g["PreToolUse"][0]["hooks"][0]
 assert "--harness antigravity" in h["command"] and h["timeout"] == 15, h
+
+# Isolated T3 Antigravity profiles receive t3-progress-title-sync without pre-tool-guard and preserve custom hooks + 0600 perms
+for prof_path, expect_custom in ((pa, True), (pb, False)):
+    assert stat.S_IMODE(os.stat(prof_path).st_mode) == 0o600, (prof_path, oct(os.stat(prof_path).st_mode))
+    pd = json.load(open(prof_path))
+    assert "pre-tool-guard" not in pd, (prof_path, pd)
+    if expect_custom:
+        assert pd["custom-hook"]["Stop"][0]["command"] == "echo custom-t3-profile", pd
+    sync_stop = pd["t3-progress-title-sync"]["Stop"]
+    assert len(sync_stop) == 1 and "--harness antigravity" in sync_stop[0]["command"] and sync_stop[0]["timeout"] == 10, sync_stop
 PY
+    # Idempotency on T3 profile hooks.json
+    cp "$HOME/.t3/userdata/providers/antigravity/profile-a/config/hooks.json" "$HOME/t3-profile-a.after1"
+    install_dotfiles >/dev/null
+    cmp -s "$HOME/t3-profile-a.after1" "$HOME/.t3/userdata/providers/antigravity/profile-a/config/hooks.json" \
+      || fail "second install should not rewrite T3 Antigravity profile hooks.json"
+
+    # Malformed T3 profile hooks.json must fail non-zero and remain untouched
+    printf '{"t3-progress-title-sync": null}\n' > "$HOME/.t3/userdata/providers/antigravity/profile-b/config/hooks.json"
+    if install_dotfiles > "$HOME/bad-t3-profile.out" 2>&1; then
+      fail "install_dotfiles should return non-zero when T3 Antigravity profile hooks.json has invalid schema"
+    fi
+    assert_eq '{"t3-progress-title-sync": null}' "$(cat "$HOME/.t3/userdata/providers/antigravity/profile-b/config/hooks.json")" \
+      "invalid T3 profile hooks.json must stay untouched"
+    rm -f "$HOME/.t3/userdata/providers/antigravity/profile-b/config/hooks.json"
+
+    # Explicit T3CODE_HOME override targets only the override directory without touching $HOME/.t3
+    local custom_t3="$HOME/custom-t3-home"
+    mkdir -p "$custom_t3/userdata/providers/antigravity/override-prof/config"
+    (
+      export T3CODE_HOME="$custom_t3"
+      install_dotfiles >/dev/null
+    )
+    python3 - "$custom_t3/userdata/providers/antigravity/override-prof/config/hooks.json" <<'PY'
+import json, sys
+pd = json.load(open(sys.argv[1]))
+assert "pre-tool-guard" not in pd, pd
+sync_stop = pd["t3-progress-title-sync"]["Stop"]
+assert len(sync_stop) == 1 and "--harness antigravity" in sync_stop[0]["command"], sync_stop
+PY
+    assert_false "T3CODE_HOME override should not recreate deleted $HOME/.t3 profile hooks.json" \
+      test -e "$HOME/.t3/userdata/providers/antigravity/profile-b/config/hooks.json"
+
+    # Malformed nested hooks.Stop in Claude settings.json and Codex hooks.json must fail non-zero and stay untouched
+    for bad_stop in \
+      '{"hooks": {"Stop": null}}' \
+      '{"hooks": {"Stop": [null]}}' \
+      '{"hooks": {"Stop": [{"hooks": "bad"}]}}' \
+      '{"hooks": {"Stop": [{"hooks": [123]}]}}'; do
+      printf '%s\n' "$bad_stop" > "$HOME/.claude/settings.json"
+      if install_dotfiles > "$HOME/bad-claude-stop.out" 2>&1; then
+        fail "install_dotfiles should reject invalid Claude hooks.Stop: $bad_stop"
+      fi
+      assert_eq "$bad_stop" "$(cat "$HOME/.claude/settings.json")" "invalid Claude settings.json must stay untouched: $bad_stop"
+    done
+    rm -f "$HOME/.claude/settings.json"
+
+    for bad_stop in \
+      '{"hooks": {"Stop": null}}' \
+      '{"hooks": {"Stop": [null]}}' \
+      '{"hooks": {"Stop": [{"hooks": "bad"}]}}' \
+      '{"hooks": {"Stop": [{"hooks": [123]}]}}'; do
+      printf '%s\n' "$bad_stop" > "$HOME/.codex/hooks.json"
+      if install_dotfiles > "$HOME/bad-codex-stop.out" 2>&1; then
+        fail "install_dotfiles should reject invalid Codex hooks.Stop: $bad_stop"
+      fi
+      assert_eq "$bad_stop" "$(cat "$HOME/.codex/hooks.json")" "invalid Codex hooks.json must stay untouched: $bad_stop"
+    done
+    rm -f "$HOME/.codex/hooks.json"
 
     # 5. Short timeout (<10s) raised to 10s; non-matching matcher ('read_file') still appends run_command group
     cat > "$HOME/.gemini/config/hooks.json" <<JSON
@@ -1286,12 +1382,14 @@ import json, os, shlex, sys
 h = sys.argv[1]
 for rel, ev, flag in [
     (".claude/settings.json", "PreToolUse", "claude"),
+    (".claude/settings.json", "Stop", "claude"),
     (".gemini/settings.json", "BeforeTool", "gemini"),
     (".codex/hooks.json", "PreToolUse", "codex"),
+    (".codex/hooks.json", "Stop", "codex"),
 ]:
     d = json.load(open(os.path.join(h, rel)))
     cmds = [x["command"] for g in d["hooks"][ev] for x in g["hooks"] if f"--harness {flag}" in x["command"]]
-    assert len(cmds) == 1, (rel, cmds)
+    assert len(cmds) == 1, (rel, ev, cmds)
     parsed = shlex.split(cmds[0])
     assert parsed[1:] == ["--harness", flag] and os.path.exists(parsed[0]), parsed
 agy_d = json.load(open(os.path.join(h, ".gemini/config/hooks.json")))
@@ -1299,6 +1397,10 @@ agy_cmds = [x["command"] for g in agy_d["pre-tool-guard"]["PreToolUse"] for x in
 assert len(agy_cmds) == 1, agy_cmds
 agy_parsed = shlex.split(agy_cmds[0])
 assert agy_parsed[1:] == ["--harness", "antigravity"] and os.path.exists(agy_parsed[0]), agy_parsed
+agy_sync_cmds = [x["command"] for x in agy_d["t3-progress-title-sync"]["Stop"] if "--harness antigravity" in x["command"]]
+assert len(agy_sync_cmds) == 1, agy_sync_cmds
+agy_sync_parsed = shlex.split(agy_sync_cmds[0])
+assert agy_sync_parsed[1:] == ["--harness", "antigravity"] and os.path.exists(agy_sync_parsed[0]), agy_sync_parsed
 PY
   )
   rm -rf "$apos_home"
