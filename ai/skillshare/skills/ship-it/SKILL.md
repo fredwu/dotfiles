@@ -19,12 +19,15 @@ Push the current branch to its tracking remote (setting upstream if none is conf
 
 ## 3. Monitor CI and fix failures
 
-Locate the CI runs or checks for the pushed commit (using host PR/CI tools when a PR is active, `gh run list`, or the project's configured CI CLI). If the repository has no CI configured, note that and proceed to deploy.
+Locate all CI runs and checks for the pushed commit SHA:
 
-Wait for CI to complete without unbounded foreground waits or aggressive polling:
+- Prefer the active host's PR/CI tools first (loading deferred host tools when applicable—see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md), such as T3 Code's `pull_request_*`/`ci_logs`/`ci_rerun`/`watch_pull_request` or Paseo's `subscribe_change_request`).
+- Otherwise use the project's configured CI CLI or `gh`: confirm whether CI is configured in the repository (for example `.github/workflows/` or configured external checks) before treating empty results as "no CI". Query runs and checks scoped to the pushed commit (`gh run list --commit <sha>`, `gh pr checks`, or commit check-runs), allowing a brief bounded wait for newly pushed runs to register. If the repository genuinely has no CI configured, note that and proceed to deploy.
 
-- Prefer reactive host PR/CI watch tools when active (following the host runtime's wait controls).
-- Otherwise bound CLI watch calls with `timeout -k <grace> <duration>` (for example `timeout -k 10 300 gh run watch <run-id> --exit-status`). When a bounded watch expires, inspect run status (such as `gh run view <run-id>`) for queued, stuck, or approval-gated jobs before starting another bounded wait; stop and report with evidence if a run is waiting on manual approval or remains stalled.
+Wait for all required CI runs and checks to complete without unbounded foreground waits or aggressive polling:
+
+- Prefer reactive host PR/CI watch tools when active (following the host runtime's wait controls; unwatch before handback where required).
+- Otherwise bound CLI watch calls with `timeout -k <grace> <duration>` and close stdin (for example `timeout -k 10 300 gh run watch <run-id> --exit-status --compact -i 15 </dev/null`), watching every required run/check for the pushed commit rather than only one workflow ID. If `gh run watch` is unsupported (such as fine-grained PAT auth) or a bounded watch expires, inspect status with `gh run view` / `gh pr checks` for queued, stuck, or approval-gated jobs before continuing; stop and report with evidence if a run is waiting on manual approval or remains stalled.
 
 When a check fails:
 

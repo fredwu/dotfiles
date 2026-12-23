@@ -3,7 +3,7 @@
 Draft-only templates for optional recurring scheduled tasks (use the active host scheduler, local-time timezone handling, and draft-retention settings in `execute-plan/references/host-runtimes/index.md`). None are enabled automatically; activate only the ones you want, and delete any routine whose output you did not act on over the last month.
 
 Every scheduled routine must follow three rules:
-1. **Deterministic pre-check first:** compare a cheap signal (git HEAD, `mix hex.audit`, outdated deps count, CI status) against stored state; if unchanged or clean, log `no_change` and stop immediately without exploring.
+1. **Deterministic pre-check first:** compare a cheap signal (git HEAD, `mix hex.audit`, outdated deps count, CI status) against stored state; if unchanged or clean, log `no_change` and stop immediately without exploring. When wiring a pre-check into a host-native pre-check flag (such as Orca's `--precheck`, which launches the agent on exit `0` and skips on non-zero), make sure the command exits `0` only when actionable work exists (for example, negate audit commands that exit `0` when clean with `! (...)`).
 2. **Draft-only stop:** unattended runs cannot answer interactive approvals; stop at a saved `.local/` report or issue draft—never push, deploy, migrate, or send external messages.
 3. **Silent when nothing changed:** report only actionable changes.
 

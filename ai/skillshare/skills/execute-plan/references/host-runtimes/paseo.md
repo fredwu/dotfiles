@@ -65,7 +65,7 @@ Inspect live modes via `list_providers` / `inspect_provider` and apply verified 
    - Over agent-scoped MCP (`PASEO_AGENT_ID` set): rely on `notifyOnFinish: true` (default) without tight polling; resolve verified in-scope read-only permission notifications via `respond_to_permission` (denying mode escalations and writes).
    - Over top-level (non-agent-scoped, no `PASEO_AGENT_ID`) MCP launches: callback registration requires a caller agent ID even though the schema accepts `notifyOnFinish`, so always use an explicit, permission-aware wait (and reconcile by destination workspace + unique attempt marker) rather than waiting on a callback.
    - Over CLI: run `paseo wait --timeout <sec> <id>` (in parallel background tasks for multi-reviewer panels). Because `paseo wait` returns immediately with `STATUS: permission` whenever a child requests approval, inspect the full payload (`list_pending_permissions` when callable; deny/block opaque requests), resolve each specific request with `paseo permit allow|deny`, and resume `paseo wait` on the same agent until `status` is `idle` (or terminal error).
-   - **Shell & background command waits (distinct from delegates):** Bound non-daemon shell and background commands—and wrap CLI bridge calls such as `paseo wait --timeout <sec>` when the outer tool has no wall-clock limit—with a process-terminating tool timeout or `timeout -k <grace> <duration>` (without `--foreground`, or `timeout -s KILL <duration>` for shell pipelines/subshells that spawn children), pairing wakeup-only timers such as `NotificationTimeoutSeconds` with `timeout -k` / `-s KILL` so stalled commands terminate cleanly.
+   - **Shell & background command waits (distinct from delegates):** Follow `AGENTS.md`'s command timeout rules for non-daemon shell commands—including wrapping CLI bridge calls such as `paseo wait --timeout <sec>` when the outer tool has no wall-clock limit.
 3. **Complete output retrieval:** Never treat `paseo wait`'s short activity tail as the complete review. Retrieve the full final response via `get_agent_activity` / `paseo logs --filter text <id>`, verify the post-review target fingerprint, and then assess findings.
 4. **Cleanup:** Keep completed review subagents visible in the subagents track during the session for inspection. Stop and archive (`archive_agent` / `paseo archive`) only failed, cancelled, or misconfigured replacement children.
 
@@ -83,12 +83,13 @@ Inspect live modes via `list_providers` / `inspect_provider` and apply verified 
 - **Durable state packet vs. `paseo-handoff`:** Custom `handoff` writes a portable `.local/YYMMDD-handoff-<topic>.md` state packet (required for `execute-plan` / `ship-plan` resume validation and cross-IDE continuity). Paseo's built-in `paseo-handoff` skill launches a live zero-context subagent via `create_agent`. Keep both distinct and complementary.
 - **Resume syntax:** Use the active provider's invocation syntax (`/<skill>` in Claude/Antigravity, `$<skill>` in Codex).
 
-## 4. Scheduled tasks
+## 4. Scheduled tasks & PR watch
 
 - Recurring draft-only routines run via Paseo `create_schedule` (MCP) or `paseo schedule create` (CLI), or `create_heartbeat` / `paseo heartbeat create` for same-session checks.
 - **Required flags for draft-only local-time schedules:**
   - Always pass an explicit local IANA `timezone` / `--timezone` (for example `Australia/Melbourne` or `America/New_York`) because Paseo defaults cron schedules to `UTC`.
   - Pass `archiveOnFinish: false` / `--no-archive-on-finish` when the user needs to inspect the run's workspace or draft output afterward (Paseo defaults to archiving finished runs).
+- **PR / change-request watch:** Use `subscribe_change_request` / `unsubscribe_change_request` when monitoring an active PR or change request in Paseo.
 
 ## 5. Known limits
 

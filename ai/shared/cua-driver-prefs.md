@@ -12,6 +12,7 @@ The `cua-driver` updater owns the linked vendor skill pack (`~/.cua-driver/skill
 - Preserve the user's frontmost app, keyboard focus, pointer position, and workspace/Space whenever background operation can complete the task.
 - Use `launch_app` for background launches and file opening.
 - Prefer exact-window accessibility actions with fresh `element_token` values; use screenshot coordinates only from a valid capture of that window.
+- For web browser tasks, use `AGENTS.md`'s in-host-first browser routing (host built-in browser / headless Playwright); reserve `cua-driver`'s `get_browser_state` and `browser_*` tools only for explicit requests to drive an existing external desktop browser window.
 - Keep one controller per shared desktop.
 
 ## Action execution
