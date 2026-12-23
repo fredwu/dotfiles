@@ -15,7 +15,7 @@ Both `write-plan-refactor` and `write-plan-perf` are in scope as one audit:
 
 - Override `write-plan-refactor`'s handoffs to `write-plan-perf` and `write-plan-perf`'s narrower focus: neither structural/legacy/documentation findings nor runtime-performance/test-speed/coverage findings are relegated to out-of-scope notes.
 - Only evidenced findings outside both skills become brief notes under `audit-plans.md`.
-- Use `write-plan-perf`'s `Measure` rules and `write-plan-refactor`'s raw-history and structural-tool signals during investigation so findings combine runtime measurement, git churn/hotspot history, and static analysis where safe and practical.
+- Use `write-plan-perf`'s `Measure` rules and `write-plan-refactor`'s raw-history and structural-tool signals during investigation so findings combine runtime measurement, git churn/hotspot history, and static analysis where safe and practical (`write-plan-perf`'s `Measure` allowance for local build outputs, test databases, and tool caches governs over `write-plan-refactor`'s no-compilation rule during the combined audit while tracked files remain untouched).
 
 ## Synthesis
 

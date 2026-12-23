@@ -4,7 +4,7 @@ Apply this policy to implementation checks, review-loop verification, and every 
 
 ## Record
 
-For each gate, keep a short record in context: the exact command, options, and working directory; the result; the checkpoint or run that produced it; and the state it checked. Identify the state so that later changes are detectable, for example the commit plus the dirty and untracked files, or content hashes. A commit ID alone is not enough when relevant files are dirty or untracked. Note relevant runtime, tool, service, fixture, or data versions when they can change. Record only non-secret values, never credentials. Logs follow the calling skill's temporary-file rules.
+For each gate, keep a short record in context: the exact command, options, and working directory; the result; the checkpoint or run that produced it; and the state it checked. Identify the state so that later changes are detectable by recording the commit (`HEAD`) plus content identities (such as file hashes or diff digests) for relevant dirty and untracked inputs. Neither a commit ID alone nor a matching `HEAD` and dirty path list proves unchanged content. Note relevant runtime, tool, service, fixture, or data versions when they can change. Record only non-secret values, never credentials. Logs follow the calling skill's temporary-file rules.
 
 ## Reuse or rerun
 

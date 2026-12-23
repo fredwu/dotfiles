@@ -29,4 +29,4 @@ Distinguish host-orchestrated delegate waits from shell or background command wa
 
 Assess the content under the shared skills. Prose, Markdown, and structured output are all valid; missing bookkeeping does not need a retry or another model call. Keep useful partial findings and state material coverage gaps. Transport completion does not prove a clean review.
 
-A single review returns without repairs or another review. Loops retry genuine failures under the recovery policy. After assessment, also after a failure, remove only task-owned scratch; keep provider state, deliverables, and unrelated files. Save reports or transcripts only on request.
+Genuine launch, transport, provider, or misconfiguration failures retry under the recovery policy (`code-review-loop/references/failure-recovery.md`, up to 3 attempts) in both one-shot and loop reviews; a single review then returns without repairs or chaining another review round. After assessment, also after a failure, remove only task-owned scratch; keep provider state, deliverables, and unrelated files. Save reports or transcripts only on request.
