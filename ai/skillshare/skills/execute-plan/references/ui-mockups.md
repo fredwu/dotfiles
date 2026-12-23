@@ -13,7 +13,7 @@ Do not apply it to copy changes, small style fixes, bug fixes that keep the curr
 - Inspect the existing UI, design tokens, components, and any project design guidance first. Load a relevant design skill when one applies.
 - Before sketching layouts, restate the screen from its noun to its core user verbs (what the user must notice, decide, or finish, and under what constraint). Use those verbs to explore interaction models rather than defaulting to a generic card or form layout.
 - Draft three directions that differ in a material way, such as structure, hierarchy, or interaction model—including at least one direction that borrows a proven interaction pattern from an adjacent domain (such as a command palette, dense triage table, inline live-preview editor, or progressive checklist) when it fits the task. Do not draft small variants of one idea.
-- Make each mockup a static HTML page that uses the project's real tokens, components, and content where practical. For a terminal or native UI, use the nearest equivalent, such as a text wireframe or a platform preview.
+- Make each mockup a **local**, self-contained static HTML file (per `AGENTS.md`'s local-only mockup rule) that uses the project's real tokens, components, and content where practical. For a terminal or native UI, use the nearest local equivalent, such as a text wireframe or a local platform preview.
 - Show the states that matter: typical content, empty, loading, error, and a narrow viewport where relevant.
 - Independent drafts reduce anchoring. When delegation is worth its cost, draft the directions in parallel agents under [Subagent roles and reasoning](subagent-reasoning.md). Otherwise draft them in sequence. A delegated agent drafts in sequence unless its parent authorizes children, and reports the selected direction to its parent.
 
@@ -27,10 +27,10 @@ Render each mockup and examine a screenshot, not only its markup, using the stat
 - Coverage of the states above, accessibility, and responsiveness.
 - Implementation cost and risk.
 
-Select the best direction, or combine the strongest parts of several directions into one. Record the selected direction and a one-line reason in context.
+Select the best direction, or combine the strongest parts of several directions into one. Record the selected direction and a one-line reason in context. When the user asks to view or review mockups, display the local mockups using the user-facing display routing in [Final Pass](../../final-pass/SKILL.md#visual-verification) and [Host runtime adapters](host-runtimes/index.md).
 
 ## Implement and check
 
 Implement the selected direction. During the phase `final-pass` (`Visual verification`), render the real UI once under [Final Pass](../../final-pass/SKILL.md#visual-verification) (inheriting its tool routing and headless/server boundaries) and compare it with the selected mockup. Correct material differences, or record why the implementation must differ.
 
-Mockups are temporary files under [Temporary files](../SKILL.md#temporary-files). In the final report, give the selected direction in one line.
+Internal exploration mockups are temporary files under [Temporary files](../SKILL.md#temporary-files); keep local mockup files when the user asked to keep them or when an active local viewer or file link depends on them, and report their path. In the final report, give the selected direction in one line.

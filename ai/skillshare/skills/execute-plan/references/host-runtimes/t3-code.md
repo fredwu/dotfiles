@@ -39,7 +39,9 @@ If T3 tools are not listed, try `orchestrator_capabilities` once, loading deferr
 
 ## 2. Static HTML & browser visual verification
 
-- **Static HTML / mockups:** Use `html_preview` (returns a PNG without opening a shared tab; do not call `html_render` or `preview_*` unless browser work was requested).
+- **Static HTML / mockups (local only per `AGENTS.md`):**
+  - **Agent self-inspection (unasked):** Use `html_preview` (returns a PNG without starting a server, opening a shared tab, or posting an unasked inline render; do not call `html_render` or `preview_*`).
+  - **User-facing display (when the user asks for or wants to review mockups/visuals):** Preview with `html_preview` first, then render inline inside T3 Code with `html_render`, clamping `height` to `80..2000` (using `html_preview`'s `contentHeight`, capped at `2000`; the frame still grows to fit content). Because `html_render` fixes width to the reply column (`728px` desktop, ~`360px` phone), when a desktop layout depends on breakpoints wider than `728px`, also render a local `.png` file at the intended width (for example via Playwright CLI) and embed it by absolute path. Never start a server or open `preview_*` just to show a static mockup.
 - **Unasked web UI / CSS / JS motion self-verification:** Do not call `preview_*` or `preview_recording_*` unasked; use an isolated browser tool such as Playwright CLI so no unasked shared tab is opened.
 - **Requested browser tasks:** Use `preview_open`, `preview_snapshot`, `preview_act`, `preview_evaluate` (and `preview_recording_*` for motion) when available, closing any tab you opened for verification when done:
   - Use the `default` profile when the user's logged-in sessions are needed; ask the user to sign in in that profile rather than an automation browser, and never restart or close a browser in which the user signed in.

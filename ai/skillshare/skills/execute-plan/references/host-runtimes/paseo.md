@@ -71,7 +71,9 @@ Inspect live modes via `list_providers` / `inspect_provider` and apply verified 
 
 ## 2. Static HTML & browser visual verification
 
-- **Static HTML / mockups:** Paseo has no headless HTML-to-PNG self-inspection tool (its Progress panel renders HTML for users, not agent PNG capture). Use an isolated browser/screenshot tool such as Playwright CLI.
+- **Static HTML / mockups (local only per `AGENTS.md`):**
+  - **Agent self-inspection (unasked):** Paseo has no headless HTML-to-PNG self-inspection tool; use an isolated browser/screenshot tool such as **Playwright CLI**.
+  - **User-facing display (when the user asks for or wants to review mockups/visuals):** When the optional Progress plugin (`@stevecastaneda/paseo-progress`) is active, save a self-contained HTML file (inline CSS and embedded images, since Paseo's sandboxed preview blocks web loads) inside the worktree and register it as a deliverable (`progress_deliverable_add` MCP tool or `paseo-progress deliverable add`), so selecting it opens Paseo's sandboxed preview tab. When Progress is unavailable (or the file is outside a worktree), share locally rendered PNG screenshots or local file paths.
 - **Unasked web UI / CSS / JS motion self-verification:** Use Playwright CLI (screenshots, state-transition captures, or video) without opening unasked tabs in a user-visible browser.
 - **Requested browser tasks:** When Paseo's optional `browser_*` MCP tools (`daemon.tools.groups.browser`: `browser_list_tabs`, `browser_new_tab`, `browser_close_tab`, `browser_resize`, `browser_snapshot`, `browser_screenshot`, `browser_logs`, `browser_click`, etc.) are enabled, prefer them for requested browser tasks (closing tabs you opened for verification when done). Paseo's Shared Browser maintains a per-workspace private browser profile separate from personal browser profiles; ask the user to sign in there rather than an automation browser and never restart or close a signed-in browser. When `browser_*` tools are disabled/unavailable, or when traces, Lighthouse, request interception, full headers, or explicit tool preference apply, fall back to `chrome-devtools` or Playwright.
 
