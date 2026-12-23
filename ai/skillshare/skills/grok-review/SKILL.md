@@ -1,6 +1,6 @@
 ---
 name: grok-review
-description: Read-only Grok review pass (explicit requests only; parallel for direct multi-reviewer requests). Use grok-review-loop for remediation.
+description: Read-only Grok review pass for code, plans, or docs (explicit requests only; parallel for direct multi-reviewer requests). Use grok-review-loop for remediation.
 metadata:
   origin: custom
 ---

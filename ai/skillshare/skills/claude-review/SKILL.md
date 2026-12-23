@@ -1,6 +1,6 @@
 ---
 name: claude-review
-description: Read-only Claude review pass (explicit requests only; parallel for direct multi-reviewer or repeat requests). Use claude-review-loop for remediation.
+description: Read-only Claude review pass for code, plans, or docs (explicit requests only; parallel for direct multi-reviewer or repeat requests). Use claude-review-loop for remediation.
 metadata:
   origin: custom
 ---

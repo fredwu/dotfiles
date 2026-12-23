@@ -1,6 +1,6 @@
 ---
 name: codex-review
-description: Read-only Codex review pass (explicit requests only; parallel for direct multi-reviewer or repeat requests). Use codex-review-loop for remediation.
+description: Read-only Codex review pass for code, plans, or docs (explicit requests only; parallel for direct multi-reviewer or repeat requests). Use codex-review-loop for remediation.
 metadata:
   origin: custom
 ---
