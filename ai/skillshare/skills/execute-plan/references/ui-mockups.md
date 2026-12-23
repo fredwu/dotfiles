@@ -31,6 +31,6 @@ Select the best direction, or combine the strongest parts of several directions 
 
 ## Implement and check
 
-Implement the selected direction. During the phase `final-pass` (`Visual verification`), render the real UI once under [Final Pass](../../final-pass/SKILL.md#visual-verification) (inheriting its tool routing and headless/server boundaries) and compare it with the selected mockup. Correct material differences, or record why the implementation must differ.
+Implement the selected direction. During the phase `final-pass` (`Visual verification`), render and verify the real UI under [Final Pass](../../final-pass/SKILL.md#visual-verification) (inheriting its Chrome/Chromium + Firefox web requirement, tool routing, and headless/server boundaries) and compare it with the selected mockup. Correct material differences, or record why the implementation must differ.
 
 Internal exploration mockups are temporary files under [Temporary files](../SKILL.md#temporary-files); keep local mockup files when the user asked to keep them or when an active local viewer or file link depends on them, and report their path. In the final report, give the selected direction in one line.
