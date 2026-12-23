@@ -21,7 +21,7 @@ Use this adapter when running inside T3 Code (verified per capability under [Hos
 
 ### Launch, isolation & idempotency
 
-1. Call `delegate_task` with the brief, `role: "review"` (for reviews; labels purpose and does not load a configured role), `interactionMode: "default"`, and normally `isolation: "shared"`.
+1. Call `delegate_task` with the brief, `role: "review"` for reviews (or `role: "research"` for read-only investigations; `role` labels purpose and does not load a configured role), `interactionMode: "default"`, and normally `isolation: "shared"`.
 2. A worktree starts from the parent commit without uncommitted edits, so use `isolation: "worktree"` only when the target is fully committed.
 3. Use a fresh `delegate_task` for each reviewer in each round, with a distinct `clientRequestId` per reviewer launch that stays the same across retries of that launch. Keep each `taskId`. Do not use top-level thread tools, and do not send review prompts to a task's `childThreadId`.
 4. If a launch response is uncertain, retry with the same `clientRequestId` and inspect the task before assuming failure. A replacement for a confirmed failed or stopped task needs a fresh task and launch key in the same round under [Recover failed attempts](../../../code-review-loop/references/failure-recovery.md).

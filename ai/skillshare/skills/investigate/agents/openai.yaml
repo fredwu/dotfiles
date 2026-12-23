@@ -1,0 +1,6 @@
+interface:
+  display_name: "Investigate"
+  short_description: "Run parallel read-only investigations and recommend actions"
+  default_prompt: "Use $investigate to run a read-only investigation in parallel across internal or named external providers/models, independently verify findings, and return collated recommendations."
+policy:
+  allow_implicit_invocation: true
