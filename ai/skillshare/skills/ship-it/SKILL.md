@@ -19,15 +19,15 @@ Push the current branch to its tracking remote (setting upstream if none is conf
 
 ## 3. Monitor CI and fix failures
 
-Locate all CI runs and checks for the pushed commit SHA:
+Locate all CI runs and checks for the pushed commit SHA (confirming whether CI is configured in the repository—for example `.github/workflows/` or configured external checks—before treating empty results from any route as "no CI"):
 
-- Prefer the active host's PR/CI tools first (loading deferred host tools when applicable—see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md), such as T3 Code's `pull_request_*`/`ci_logs`/`ci_rerun`/`watch_pull_request` or Paseo's `subscribe_change_request`).
-- Otherwise use the project's configured CI CLI or `gh`: confirm whether CI is configured in the repository (for example `.github/workflows/` or configured external checks) before treating empty results as "no CI". Query runs and checks scoped to the pushed commit (`gh run list --commit <sha>`, `gh pr checks`, or commit check-runs), allowing a brief bounded wait for newly pushed runs to register. If the repository genuinely has no CI configured, note that and proceed to deploy.
+- **When a PR is active for the pushed commit:** Prefer the active host's PR/CI tools first (loading deferred host tools when applicable—see [Host runtime adapters](../execute-plan/references/host-runtimes/index.md), such as T3 Code's `pull_request_*`/`ci_logs`/`ci_rerun`/`watch_pull_request` or Paseo's `subscribe_change_request`), verifying that the PR's fresh `headSha` matches the pushed commit before accepting green checks.
+- **When no PR is active (including direct default-branch pushes), or when host PR/CI tools are unavailable:** Use the project's configured CI CLI or `gh` scoped to the pushed commit (`gh run list --commit <sha>` and commit check-runs/statuses; when using `gh pr checks` on an active PR, verify the PR's current head SHA matches the pushed commit first so a concurrent push cannot substitute another commit's checks), allowing a brief bounded wait for newly pushed runs to register. If the repository genuinely has no CI configured, note that and proceed to deploy.
 
-Wait for all required CI runs and checks to complete without unbounded foreground waits or aggressive polling:
+Wait for all required CI runs and checks for the pushed commit to complete without unbounded foreground waits or aggressive polling:
 
-- Prefer reactive host PR/CI watch tools when active (following the host runtime's wait controls; unwatch before handback where required).
-- Otherwise bound CLI watch calls with `timeout -k <grace> <duration>` and close stdin (for example `timeout -k 10 300 gh run watch <run-id> --exit-status --compact -i 15 </dev/null`), watching every required run/check for the pushed commit rather than only one workflow ID. If `gh run watch` is unsupported (such as fine-grained PAT auth) or a bounded watch expires, inspect status with `gh run view` / `gh pr checks` for queued, stuck, or approval-gated jobs before continuing; stop and report with evidence if a run is waiting on manual approval or remains stalled.
+- Prefer reactive host PR/CI watch tools when active for a PR matching the pushed commit (following the host runtime's wait controls; unwatch before handback where required).
+- Otherwise bound CLI watch calls with `timeout -k <grace> <duration>` and close stdin (for example `timeout -k 10 300 gh run watch <run-id> --exit-status --compact -i 15 </dev/null`), watching every required run/check for the pushed commit rather than only one workflow ID. If `gh run watch` is unsupported (such as fine-grained PAT auth) or a bounded watch expires, inspect status with `gh run view` or commit check-runs (verifying matching head SHA if checking via `gh pr checks`) for queued, stuck, or approval-gated jobs before continuing; stop and report with evidence if a run is waiting on manual approval or remains stalled.
 
 When a check fails:
 

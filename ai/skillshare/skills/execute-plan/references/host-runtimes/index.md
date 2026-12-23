@@ -26,6 +26,6 @@ Before classifying a host orchestrator as absent or unavailable:
 
 To add another agent IDE later without editing custom `SKILL.md` files:
 
-1. Add `<ide>.md` in this directory covering the capability slots: orchestration & review delegation, static HTML & browser verification, session fork & handoff, scheduled tasks, thread title sync (when supported), and known limits.
+1. Add `<ide>.md` in this directory covering the capability slots: orchestration & review delegation, static HTML, browser & device verification (when supported), session fork & handoff, scheduled tasks, PR/CI watch (when supported), secret prompts (when supported), thread title sync (when supported), and known limits.
 2. Add one row to the adapter matrix above.
 3. If Claude Code runs inside that IDE with `ai/hooks/pre-tool-guard.sh`, verify its interactive vs. child/scheduled environment variables before updating `can_prompt_interactively` and `ai/hooks/test_pre_tool_guard.sh`.
