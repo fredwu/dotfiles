@@ -20,5 +20,5 @@ Every scheduled routine must follow three rules:
 
 ## 3. Monthly AI Discoverability Prompt Check (Hourbun)
 - **Suggested cadence:** Monthly (e.g. `0 9 1 * *`, 1st of the month).
-- **Pre-check:** Read `docs/operations/discoverability.md` for the prompt-check checklist and last recorded run date; if already checked within the current calendar month, log `no_change` and stop.
-- **Draft output:** Save the draft findings to `.local/YYMMDD-discoverability-check.md` for owner review; never publish or submit external directory forms automatically.
+- **Pre-check:** Check both `docs/operations/discoverability.md` (last recorded run date) and the persistent checkout's `.local/` state (whether `.local/YYMM*-discoverability-check.md` for the current calendar month or `.local/.last-discoverability-month` matching `YYYY-MM` already exists); if either covers the current calendar month, log `no_change` and stop immediately.
+- **Draft output:** Save the draft findings to `.local/YYMMDD-discoverability-check.md` and record the current `YYYY-MM` in `.local/.last-discoverability-month` (in the same persistent checkout the pre-check reads) for owner review; never publish or submit external directory forms automatically.

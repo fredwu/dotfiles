@@ -56,7 +56,7 @@ T3 Code exposes tools differently by harness—directly, through harness-native 
 ## 4. Scheduled tasks
 
 - Recurring draft-only routines run via `schedule_task` (`list_scheduled_tasks`, `delete_scheduled_task`, `run_scheduled_task_now`) or user `/schedule` using local wall-clock schedules.
-- `schedule_task` supports `interval`, `fixed_time` (with optional `weekdays`), `once`, and `webhook` triggers (no monthly cron trigger—map monthly routines such as `schedule-templates.md` #3 to a daily or weekly `fixed_time` run gated by the template's calendar-month pre-check). Pass `bindToCurrentThread: false` to avoid posting recurring runs into the active thread (it defaults to `true` in the current project), pass `enabled: false` when staging drafts, and keep deterministic pre-checks inside `prompt` (the MCP schema omits `gateScript`, which is UI-only).
+- `schedule_task` supports `interval`, `fixed_time` (with optional `weekdays`), `once`, and `webhook` triggers (no monthly cron trigger—map monthly routines such as `schedule-templates.md` #3 to a daily or weekly `fixed_time` run gated by a calendar-month pre-check that checks both the repo's last-run record and a durable local completion marker or current-month draft in the same persistent checkout). Pass `bindToCurrentThread: false` to avoid posting recurring runs into the active thread (it defaults to `true` in the current project), pass `enabled: false` when staging drafts, and keep deterministic pre-checks inside `prompt` (the MCP schema omits `gateScript`, which is UI-only).
 
 ## 5. Secrets & PR/CI tools
 
