@@ -45,6 +45,15 @@ dotfiles_append_homebrew_path() {
   export PATH
 }
 
+dotfiles_unalias_agent_conflicts() {
+  if ! dotfiles_is_agent_shell; then
+    return 0
+  fi
+  (( $+aliases[q] )) && builtin unalias -- q 2>/dev/null || true
+  (( $+aliases[p] )) && builtin unalias -- p 2>/dev/null || true
+  (( $+aliases[r] )) && builtin unalias -- r 2>/dev/null || true
+}
+
 dotfiles_apply_agent_env() {
   local root="${1:-}"
   if [[ -z "$root" || ! -f "$root/ai/shared/agent-env-common.sh" ]]; then
@@ -52,6 +61,10 @@ dotfiles_apply_agent_env() {
   fi
 
   if dotfiles_keep_interactive_env; then
+    setopt nomatch
+    if (( $+functions[alias] )); then
+      unfunction alias 2>/dev/null || true
+    fi
     export EDITOR='nvim'
     export VISUAL='nvim'
     export PAGER='less'
@@ -69,6 +82,20 @@ dotfiles_apply_agent_env() {
   if ! dotfiles_is_agent_shell; then
     return 0
   fi
+
+  setopt nonomatch
+  dotfiles_unalias_agent_conflicts
+  # Neutralize conflicting single-letter aliases even when restored from a marker-free shell snapshot.
+  alias() {
+    local _dotfiles_alias_rc=0
+    builtin alias "$@" || _dotfiles_alias_rc=$?
+    if dotfiles_is_agent_shell; then
+      (( $+aliases[q] )) && builtin unalias -- q 2>/dev/null || true
+      (( $+aliases[p] )) && builtin unalias -- p 2>/dev/null || true
+      (( $+aliases[r] )) && builtin unalias -- r 2>/dev/null || true
+    fi
+    return $_dotfiles_alias_rc
+  }
 
   dotfiles_append_homebrew_path
 

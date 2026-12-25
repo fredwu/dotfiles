@@ -54,3 +54,7 @@ if ! { typeset -f dotfiles_is_agent_shell >/dev/null 2>&1 && dotfiles_is_agent_s
   autoload -Uz compinit && compinit -C
 fi
 # <<< grok installer <<<
+
+if typeset -f dotfiles_unalias_agent_conflicts >/dev/null 2>&1; then
+  dotfiles_unalias_agent_conflicts
+fi
