@@ -1390,25 +1390,40 @@ def _starts_with_unquoted_proc_subst(rt):
     return bool(rt and rt[0][1] == "u" and (rt[0][0].startswith(">(") or rt[0][0].startswith("<(")))
 
 
+def _has_unquoted_proc_subst(rt):
+    return bool(rt and any(qmode == "u" and ("<(" in chunk or ">(" in chunk) for chunk, qmode in rt))
+
+
 def _consume_proc_subst_end(rich_tokens, idx):
-    """Consume a process substitution (`>(...)` / `<(...)`) starting at `rich_tokens[idx]`,
-    potentially spanning multiple tokens. Returns `(end_idx, balanced)`.
+    """Consume a word containing one or more unquoted process substitutions (`>(...)` / `<(...)`)
+    starting at `rich_tokens[idx]`, potentially spanning multiple tokens.
+    Returns `(end_idx, balanced)`.
     """
     depth = 0
     seen_open = False
     n = len(rich_tokens)
     for j in range(idx, n):
         rt = rich_tokens[j]
-        for k, (chunk, qmode) in enumerate(rt):
+        for chunk, qmode in rt:
             if qmode != "u":
                 continue
-            scan = chunk[1:] if (j == idx and k == 0 and (chunk.startswith(">(") or chunk.startswith("<("))) else chunk
-            for ch in scan:
+            c_i = 0
+            c_n = len(chunk)
+            while c_i < c_n:
+                if depth == 0:
+                    if c_i + 1 < c_n and chunk[c_i] in ("<", ">") and chunk[c_i + 1] == "(":
+                        depth = 1
+                        seen_open = True
+                        c_i += 2
+                        continue
+                    c_i += 1
+                    continue
+                ch = chunk[c_i]
                 if ch == "(":
                     depth += 1
-                    seen_open = True
-                elif ch == ")" and seen_open:
+                elif ch == ")":
                     depth -= 1
+                c_i += 1
         if seen_open and depth <= 0:
             return j + 1, (depth == 0)
     return n, False
@@ -1431,7 +1446,7 @@ def _rich_redirection_step_checked(rich_tokens, idx):
         return 0, True
     if len(rt) == 1 and REDIR_OP_ONLY_RE.match(first_u):
         if idx + 1 < len(rich_tokens):
-            if _starts_with_unquoted_proc_subst(rich_tokens[idx + 1]):
+            if _has_unquoted_proc_subst(rich_tokens[idx + 1]):
                 end_idx, balanced = _consume_proc_subst_end(rich_tokens, idx + 1)
                 return end_idx - idx, balanced
             return 2, True
@@ -1439,8 +1454,8 @@ def _rich_redirection_step_checked(rich_tokens, idx):
     m_pref = REDIR_OP_PREFIX_RE.match(first_u)
     if m_pref:
         rest_u = first_u[m_pref.end() :]
-        if rest_u.startswith("<(") or rest_u.startswith(">("):
-            synthetic_head = [(rest_u, "u")] + rt[1:]
+        synthetic_head = ([(rest_u, "u")] if rest_u else []) + rt[1:]
+        if _has_unquoted_proc_subst(synthetic_head):
             end_idx, balanced = _consume_proc_subst_end([synthetic_head] + rich_tokens[idx + 1 :], 0)
             return end_idx, balanced
         return 1, True
@@ -1482,7 +1497,7 @@ def _is_failable_redirection(rich_tokens, idx, step):
         target_rt = ([(tail_u, "u")] if tail_u else []) + rt[1:]
     if not target_rt:
         return True
-    if _starts_with_unquoted_proc_subst(target_rt) or _rich_has_expandable_dollar_or_bt(target_rt):
+    if _has_unquoted_proc_subst(target_rt) or _rich_has_expandable_dollar_or_bt(target_rt):
         return True
     target_txt = _rich_text(target_rt)
     if op_str in HARMLESS_FD_DUP_OPS and target_txt in ("1", "2"):
@@ -1499,7 +1514,7 @@ def _segment_has_failable_redirection(rich_tokens, attached_heredocs=None):
     i = 0
     n = len(rich_tokens)
     while i < n:
-        if _starts_with_unquoted_proc_subst(rich_tokens[i]):
+        if _has_unquoted_proc_subst(rich_tokens[i]):
             return True
         step, balanced = _rich_redirection_step_checked(rich_tokens, i)
         if step > 0:
@@ -1523,7 +1538,7 @@ def _compound_redir_is_failable(content, merged_heredocs=None):
         txt = _rich_text(rts[i])
         if txt in hd_map or (txt.startswith("__PRE_TOOL_GUARD_HEREDOC_") and txt.endswith("__")):
             return True
-        if _starts_with_unquoted_proc_subst(rts[i]):
+        if _has_unquoted_proc_subst(rts[i]):
             return True
         step, balanced = _rich_redirection_step_checked(rts, i)
         if step <= 0 or not balanced or _is_failable_redirection(rts, i, step):
@@ -1538,14 +1553,14 @@ def _token_redirection_step(tokens, idx):
     if t.startswith("<(") or t.startswith(">("):
         return 0
     if REDIR_OP_ONLY_RE.match(t):
-        if idx + 1 < len(tokens) and (tokens[idx + 1].startswith("<(") or tokens[idx + 1].startswith(">(")):
+        if idx + 1 < len(tokens) and ("<(" in tokens[idx + 1] or ">(" in tokens[idx + 1]):
             end_idx, _bal = _consume_proc_subst_end([[(tok, "u")] for tok in tokens], idx + 1)
             return end_idx - idx
         return 2 if idx + 1 < len(tokens) else 1
     m_pref = REDIR_OP_PREFIX_RE.match(t)
     if m_pref:
         rest = t[m_pref.end() :]
-        if rest.startswith("<(") or rest.startswith(">("):
+        if "<(" in rest or ">(" in rest:
             synth = [[(rest, "u")]] + [[(tok, "u")] for tok in tokens[idx + 1 :]]
             end_idx, _bal = _consume_proc_subst_end(synth, 0)
             return end_idx
@@ -1577,7 +1592,8 @@ def _expand_cmd_head_rich(rt, cwd, oldpwd, shell_vars):
 
 def _strip_redirections_from_tokens(tokens, rich_tokens=None):
     """Return a copy of `tokens` with unquoted shell redirections removed.
-    Standalone process substitutions (`<(...)` / `>(...)`) are preserved as single positional arguments.
+    Words containing unquoted process substitutions (`<(...)` / `>(...)`, standalone or embedded)
+    are preserved as single positional arguments.
     """
     n = len(tokens)
     rts = rich_tokens if (rich_tokens is not None and len(rich_tokens) == n) else None
@@ -1588,12 +1604,12 @@ def _strip_redirections_from_tokens(tokens, rich_tokens=None):
         if rstep:
             i += rstep
             continue
-        if rts is not None and _starts_with_unquoted_proc_subst(rts[i]):
+        if rts is not None and _has_unquoted_proc_subst(rts[i]):
             end_idx, _bal = _consume_proc_subst_end(rts, i)
             out.append(" ".join(tokens[i:end_idx]))
             i = end_idx
             continue
-        if rts is None and (tokens[i].startswith("<(") or tokens[i].startswith(">(")):
+        if rts is None and ("<(" in tokens[i] or ">(" in tokens[i]):
             end_idx, _bal = _consume_proc_subst_end([[(tok, "u")] for tok in tokens], i)
             out.append(" ".join(tokens[i:end_idx]))
             i = end_idx
@@ -3901,7 +3917,7 @@ def _extract_shift_spec(rts, in_case=False):
         if rstep:
             si += rstep
             continue
-        if _starts_with_unquoted_proc_subst(cmd_rts[si]):
+        if _has_unquoted_proc_subst(cmd_rts[si]):
             end_idx, _bal = _consume_proc_subst_end(cmd_rts, si)
             s_args.append(cmd_rts[si])
             si = end_idx
@@ -4147,6 +4163,37 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
             cpaths = None
             in_cond = False
 
+        def _push_nested_cf_openers(toks_tail):
+            j_o = 0
+            while j_o < len(toks_tail):
+                w_o = toks_tail[j_o]
+                if w_o in ("!", "time", "-p", "--"):
+                    j_o += 1
+                    continue
+                if w_o == "if":
+                    _flush_cond()
+                    cf_stack.append({"kind": "if", "cond_paths": None, "exit_paths": [], "has_else": False})
+                    _push_nested_cf_openers(toks_tail[j_o + 1 :])
+                elif w_o == "case":
+                    _flush_cond()
+                    cf_stack.append({"kind": "case", "pre_paths": list(paths), "exit_paths": []})
+                    if "in" in toks_tail[j_o + 1 :]:
+                        in_k = toks_tail.index("in", j_o + 1) + 1
+                        for k_c in range(in_k, len(toks_tail)):
+                            rp_c = _find_case_arm_rparen(toks_tail[k_c])
+                            if rp_c >= 0:
+                                aft = toks_tail[k_c][rp_c + 1 :]
+                                _push_nested_cf_openers(([aft] if aft else []) + toks_tail[k_c + 1 :])
+                                break
+                            if (
+                                k_c + 1 < len(toks_tail)
+                                and toks_tail[k_c + 1] == ")"
+                                and not ASSIGN_OP_RE.match(toks_tail[k_c])
+                            ):
+                                _push_nested_cf_openers(toks_tail[k_c + 2 :])
+                                break
+                break
+
         idx = 0
         n_seq = len(seq)
         while idx < n_seq:
@@ -4272,24 +4319,25 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
             sep = _op_sep(next_op, has_more)
 
             # Control-flow frame transitions (`if`/`then`/`elif`/`else`/`fi`, `case`/`esac`).
-            if raw_head == "if":
-                _flush_cond()
-                cf_stack.append({"kind": "if", "cond_paths": None, "exit_paths": [], "has_else": False})
+            if raw_head in ("if", "case"):
+                _push_nested_cf_openers(raw_toks)
             elif raw_head == "then" and cf_stack and cf_stack[-1]["kind"] == "if":
                 _flush_cond()
-                if cf_stack[-1]["cond_paths"] is None:
-                    cf_stack[-1]["cond_paths"] = list(paths)
+                cf_stack[-1]["cond_paths"] = list(paths)
+                _push_nested_cf_openers(raw_toks[1:])
             elif raw_head == "elif" and cf_stack and cf_stack[-1]["kind"] == "if":
                 _flush_cond()
                 fr = cf_stack[-1]
                 fr["exit_paths"].extend(paths)
                 paths = list(fr["cond_paths"]) if fr["cond_paths"] is not None else list(paths)
+                _push_nested_cf_openers(raw_toks[1:])
             elif raw_head == "else" and cf_stack and cf_stack[-1]["kind"] == "if":
                 _flush_cond()
                 fr = cf_stack[-1]
                 fr["exit_paths"].extend(paths)
                 fr["has_else"] = True
                 paths = list(fr["cond_paths"]) if fr["cond_paths"] is not None else list(paths)
+                _push_nested_cf_openers(raw_toks[1:])
             elif raw_head == "fi":
                 _flush_cond()
                 fi_txt = f"{content}{sep}"
@@ -4302,9 +4350,6 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                     paths = _cap_paths(merged_p)
                 _append_dormant(fi_txt)
                 continue
-            elif raw_head == "case":
-                _flush_cond()
-                cf_stack.append({"kind": "case", "pre_paths": list(paths), "exit_paths": []})
             elif raw_head == "esac":
                 _flush_cond()
                 esac_txt = f"{content}{sep}"
@@ -4319,14 +4364,22 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                     paths = _cap_paths(merged_p)
                 _append_dormant(esac_txt)
                 continue
+            elif raw_head in ("do", "while", "until", "!", "time"):
+                _push_nested_cf_openers(raw_toks[1:])
             elif cf_stack and cf_stack[-1]["kind"] == "case" and raw_head:
-                if _find_case_arm_rparen(raw_head) >= 0 or (
+                rp_arm = _find_case_arm_rparen(raw_head)
+                if rp_arm >= 0 or (
                     len(raw_toks) >= 2 and raw_toks[1] == ")" and not ASSIGN_OP_RE.match(raw_head)
                 ):
                     _flush_cond()
                     fr = cf_stack[-1]
                     fr["exit_paths"].extend(paths)
                     paths = _cap_paths(paths + list(fr["pre_paths"]))
+                    if rp_arm >= 0:
+                        aft = raw_head[rp_arm + 1 :]
+                        _push_nested_cf_openers(([aft] if aft else []) + raw_toks[1:])
+                    else:
+                        _push_nested_cf_openers(raw_toks[2:])
 
             # Loop detection (`for`/`select`/`while`/`until`, including after `then`/`elif`/`else`/`do`/`!`/`time`).
             is_loop_opener = raw_head in ("for", "select", "while", "until")
@@ -4352,6 +4405,21 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                     d_k, d_c, d_p, _d_n = inner_slice[-1]
                     inner_slice[-1] = (d_k, d_c, d_p, None)
                     rep_loop_txt = None
+
+                    def _expand_loop_iter(start_off):
+                        exp_iter = _expand_seq(inner_slice, [([], start_off)], allow_loop_expand=False, depth=depth + 1)
+                        if not exp_iter:
+                            return [(done_sep, start_off)]
+                        variants = []
+                        seen_v = set()
+                        for e_ch, e_off in exp_iter:
+                            txt = "".join(e_ch) + done_sep
+                            key = (txt, e_off)
+                            if key not in seen_v:
+                                seen_v.add(key)
+                                variants.append((txt, e_off))
+                        return variants
+
                     if not in_cond:
                         if done_next_is_andor:
                             new_cp = []
@@ -4362,11 +4430,11 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                                 if loop_ovf:
                                     overflow = True
                                 for k_off in sorted(loop_offs):
-                                    exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
-                                    iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
-                                    if rep_loop_txt is None:
-                                        rep_loop_txt = iter_txt
-                                    new_cp.append((ch + [iter_txt], frozenset({k_off}), frozenset({k_off})))
+                                    for iter_txt, e_off in _expand_loop_iter(k_off):
+                                        if rep_loop_txt is None:
+                                            rep_loop_txt = iter_txt
+                                        out_offs = frozenset({e_off, entry_off} if k_off == entry_off else {e_off})
+                                        new_cp.append((ch + [iter_txt], out_offs, out_offs))
                             cpaths = _cap_cpaths(new_cp)
                             in_cond = True
                         else:
@@ -4378,11 +4446,16 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                                 if loop_ovf:
                                     overflow = True
                                 for k_off in sorted(loop_offs):
-                                    exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
-                                    iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
-                                    if rep_loop_txt is None:
-                                        rep_loop_txt = iter_txt
-                                    new_p.append((ch + [iter_txt], k_off))
+                                    variants = _expand_loop_iter(k_off)
+                                    has_entry_exit = False
+                                    for iter_txt, e_off in variants:
+                                        if rep_loop_txt is None:
+                                            rep_loop_txt = iter_txt
+                                        new_p.append((ch + [iter_txt], e_off))
+                                        if e_off == entry_off:
+                                            has_entry_exit = True
+                                    if k_off == entry_off and not has_entry_exit and variants:
+                                        new_p.append((ch + [variants[0][0]], entry_off))
                             paths = _cap_paths(new_p)
                     else:
                         new_cp = []
@@ -4390,11 +4463,14 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                             act = t_o if eff_prev == "&&" else (f_o if eff_prev == "||" else (t_o | f_o))
                             if not act:
                                 fb_off = min(t_o | f_o) if (t_o | f_o) else 0
-                                exp_iter = _expand_seq(inner_slice, [([], fb_off)], allow_loop_expand=False, depth=depth + 1)
-                                iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
-                                if rep_loop_txt is None:
-                                    rep_loop_txt = iter_txt
-                                new_cp.append((ch + [iter_txt], t_o, f_o))
+                                seen_fb = set()
+                                for iter_txt, _e_off in _expand_loop_iter(fb_off):
+                                    if iter_txt in seen_fb:
+                                        continue
+                                    seen_fb.add(iter_txt)
+                                    if rep_loop_txt is None:
+                                        rep_loop_txt = iter_txt
+                                    new_cp.append((ch + [iter_txt], t_o, f_o))
                                 continue
                             loop_offs, loop_ovf = _compute_loop_reachable_offsets(
                                 act, loop_specs, num_args, max_offsets
@@ -4402,17 +4478,17 @@ def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSET
                             if loop_ovf:
                                 overflow = True
                             for k_off in sorted(loop_offs):
-                                exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
-                                iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
-                                if rep_loop_txt is None:
-                                    rep_loop_txt = iter_txt
-                                if eff_prev == "&&":
-                                    nt, nf = frozenset({k_off}), frozenset(f_o | {k_off})
-                                elif eff_prev == "||":
-                                    nt, nf = frozenset(t_o | {k_off}), frozenset({k_off})
-                                else:
-                                    nt, nf = frozenset({k_off}), frozenset({k_off})
-                                new_cp.append((ch + [iter_txt], nt, nf))
+                                for iter_txt, e_off in _expand_loop_iter(k_off):
+                                    if rep_loop_txt is None:
+                                        rep_loop_txt = iter_txt
+                                    out_offs = {e_off, k_off} if k_off in act else {e_off}
+                                    if eff_prev == "&&":
+                                        nt, nf = frozenset(out_offs), frozenset(f_o | out_offs)
+                                    elif eff_prev == "||":
+                                        nt, nf = frozenset(t_o | out_offs), frozenset(out_offs)
+                                    else:
+                                        nt, nf = frozenset(out_offs), frozenset(out_offs)
+                                    new_cp.append((ch + [iter_txt], nt, nf))
                         cpaths = _cap_cpaths(new_cp)
                         if not done_next_is_andor and done_next_op not in ("|", "|&"):
                             _flush_cond()
@@ -4557,13 +4633,14 @@ def _merge_branches(branches):
     return merged_st, merged_vr, merged_fn
 
 
-def _leading_negation_parity(tokens):
+def _leading_negation_parity(tokens, in_case=False):
     """Return True if an odd number of leading `!` negation keywords precede the command."""
     neg = False
+    toks = list(tokens)
+    local_in_case = in_case
     i = 0
-    n = len(tokens)
-    while i < n:
-        w = tokens[i]
+    while i < len(toks):
+        w = toks[i]
         if w == "!":
             neg = not neg
             i += 1
@@ -4573,11 +4650,74 @@ def _leading_negation_parity(tokens):
             continue
         if w == "time":
             i += 1
-            while i < n and tokens[i] in ("-p", "--"):
+            while i < len(toks) and toks[i] in ("-p", "--"):
                 i += 1
             continue
+        if w == "case" and "in" in toks[i + 1 :]:
+            i = toks.index("in", i + 1) + 1
+            local_in_case = True
+            continue
+        if local_in_case:
+            rp = _find_case_arm_rparen(w)
+            if rp >= 0:
+                after = w[rp + 1 :]
+                if after:
+                    toks[i] = after
+                else:
+                    i += 1
+                local_in_case = False
+                continue
+            if i + 1 < len(toks) and toks[i + 1] == ")" and not ASSIGN_OP_RE.match(w):
+                i += 2
+                local_in_case = False
+                continue
         break
     return neg
+
+
+def _body_may_change_dir(body, known_funcs=None, depth=0, visited_funcs=None):
+    """Return True if `body` contains a `cd`, `pushd`, or `popd` command (directly or via a known function)."""
+    if depth > 6:
+        return True
+    seen_fns = visited_funcs if visited_funcs is not None else set()
+    case_depth = 0
+    for kind, content, _p, _n in split_top_level(body):
+        if kind in ("group", "subshell", "subst"):
+            if _body_may_change_dir(content, known_funcs, depth + 1, seen_fns):
+                return True
+            continue
+        if kind != "cmd":
+            continue
+        rts = tokenize_rich(strip_unquoted_comment(content))
+        if not rts:
+            continue
+        raw_head = _rich_text(rts[0])
+        if raw_head == "case" or (
+            raw_head in ("then", "else", "do", "if", "elif", "while", "until", "!", "time")
+            and len(rts) >= 2
+            and _rich_text(rts[1]) == "case"
+        ):
+            case_depth += 1
+        elif raw_head == "esac" and case_depth > 0:
+            case_depth -= 1
+        stripped = _strip_shell_prefixes_rich(rts, in_case=(case_depth > 0))
+        if not stripped:
+            continue
+        _assigns, rest = _split_leading_assigns_rich(stripped)
+        if not rest:
+            continue
+        cmd_rts, is_lookup = _strip_builtin_prefixes_rich(rest)
+        if is_lookup or not cmd_rts:
+            continue
+        c_raw = _rich_text(cmd_rts[0])
+        if os.path.basename(c_raw) in ("cd", "pushd", "popd"):
+            return True
+        if known_funcs and "/" not in c_raw and c_raw in known_funcs and c_raw not in seen_fns:
+            seen_fns.add(c_raw)
+            for sub_body, _sub_is_sub, _sub_redir in known_funcs[c_raw]["defs"]:
+                if _body_may_change_dir(sub_body, known_funcs, depth + 1, seen_fns):
+                    return True
+    return False
 
 
 def _exec_has_command(cmd_rts, has_heredocs=False):
@@ -4588,7 +4728,7 @@ def _exec_has_command(cmd_rts, has_heredocs=False):
     n = len(cmd_rts)
     after_ddash = False
     while i < n:
-        if _starts_with_unquoted_proc_subst(cmd_rts[i]):
+        if _has_unquoted_proc_subst(cmd_rts[i]):
             return False
         rstep, balanced = _rich_redirection_step_checked(cmd_rts, i)
         if not balanced:
@@ -5272,6 +5412,7 @@ def _eval_command(
             # Brace group runs in parent shell unless piped/backgrounded (and in Zsh also when last pipe stage).
             pass_loops = _all_enclosing_loops() if (not strictly_child_shell and not is_last_pipe_stage) else None
             pass_returns = func_return_collector if not strictly_child_shell else None
+            group_negated_returns = [] if (pass_returns is not None and pipeline_negated) else None
             has_group_redir = (
                 cur_idx + 1 < len(items)
                 and items[cur_idx + 1][0] == "cmd"
@@ -5282,8 +5423,11 @@ def _eval_command(
                 content, _active_cwds_set(), policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
                 start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
                 outer_loops=pass_loops,
-                func_return_collector=pass_returns,
+                func_return_collector=(group_negated_returns if group_negated_returns is not None else pass_returns),
             )
+            if group_negated_returns:
+                for _rtag, rst, rvr, rfn in group_negated_returns:
+                    pass_returns.append(("both", rst, rvr, rfn))
             worst = merge_decisions(worst, res)
             if is_last_pipe_stage or (has_group_redir and not strictly_child_shell):
                 active_states, active_vars, cur_funcs = _merge_branches([
@@ -5306,9 +5450,6 @@ def _eval_command(
         if not tokens:
             _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
-
-        if _leading_negation_parity(tokens):
-            pipeline_negated = not pipeline_negated
 
         # Track shell control-flow structures (`if`/`elif`/`else`/`fi`, `case`/`esac`, loops) for sound
         # directory, variable, and function merging across branches and iterations.
@@ -5448,6 +5589,8 @@ def _eval_command(
                     pipeline_negated = False
 
         in_case_ctx = bool(cf_stack and cf_stack[-1]["kind"] == "case")
+        if _leading_negation_parity(tokens, in_case=in_case_ctx):
+            pipeline_negated = not pipeline_negated
         attached_heredocs = [t for t in tokens if t in merged_heredocs]
         rich_tokens = [rt for rt, t in zip(rich_tokens, tokens) if t not in merged_heredocs]
         rich_tokens = _strip_shell_prefixes_rich(rich_tokens, in_case=in_case_ctx)
@@ -5592,7 +5735,7 @@ def _eval_command(
                     if rstep:
                         arg_i += rstep
                         continue
-                    if _starts_with_unquoted_proc_subst(cmd_rts[arg_i]):
+                    if _has_unquoted_proc_subst(cmd_rts[arg_i]):
                         end_ps, _bal_ps = _consume_proc_subst_end(cmd_rts, arg_i)
                         call_args.append(" ".join(_rich_text(rt) for rt in cmd_rts[arg_i:end_ps]))
                         arg_i = end_ps
@@ -5670,6 +5813,7 @@ def _eval_command(
                     else:
                         eval_bodies = [fbody]
 
+                    def_seen_cwds = {s[0] for s in f_call_states}
                     for eval_body in eval_bodies:
                         if eval_body.strip():
                             f_returns = []
@@ -5702,6 +5846,7 @@ def _eval_command(
                             f_vr = {}
                             f_true_fns = [_clone_funcs(cur_funcs)]
                             f_false_fns = [_clone_funcs(cur_funcs)]
+                        def_seen_cwds |= {s[0] for s in f_true_st} | {s[0] for s in f_false_st}
                         if not fsub and not strictly_child_shell:
                             func_has_in_shell = True
                             func_true_states |= f_true_st
@@ -5721,10 +5866,15 @@ def _eval_command(
                             func_post_funcs_list.append(cur_funcs)
 
                     if shift_overflow:
-                        return _ret((
-                            "deny",
-                            "Function shift exploration limit exceeded; simplify positional argument shifting so repository guardrails can be verified.",
-                        ))
+                        ovf_cwds = def_seen_cwds | {s[0] for s in func_post_states}
+                        has_applicable_policy = any(
+                            load_policy(find_git_root(d), policy_cache) is not None for d in ovf_cwds
+                        )
+                        if has_applicable_policy or _body_may_change_dir(fbody, cur_funcs):
+                            return _ret((
+                                "deny",
+                                "Function shift exploration limit exceeded; simplify positional argument shifting so repository guardrails can be verified.",
+                            ))
 
             # Control-transfer builtins in the current shell: `exit`, `return`, `break`, `continue`, `exec <cmd>`.
             if not did_func_call and is_bare_name and first_raw == "exit":
@@ -5745,7 +5895,13 @@ def _eval_command(
                     ret_valid_args = _is_valid_exit_or_return_args(cmd_rts)
                     ret_tag = (
                         _classify_return_status(cmd_rts)
-                        if (not is_last_pipe_stage and not prefix_assign_rts and not ret_has_failable_redir and ret_valid_args)
+                        if (
+                            not is_last_pipe_stage
+                            and not prefix_assign_rts
+                            and not ret_has_failable_redir
+                            and ret_valid_args
+                            and not pipeline_negated
+                        )
                         else "both"
                     )
                     if active_states:

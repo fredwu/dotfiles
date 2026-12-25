@@ -529,6 +529,44 @@ check("r4-6: deny ( n=${#x}; az group delete ) subshell", "deny", mk('( n=${#x};
 check("r4-6: deny $(n=${#x}; az group delete) command substitution", "deny", mk('echo $(n=${#x}; az group delete -n rg)'), INTERACTIVE_CLI, "[no-az-delete]")
 check("r4-6: allow run() { n=${#1}; \"$@\"; }; run echo ok", "allow", mk('run() { n=${#1}; "$@"; }; run echo ok'), INTERACTIVE_CLI)
 
+# 3g. Round 5 review regressions
+# R5-1: Loop expansion emits every reachable path (not just exp_iter[0][0])
+check("r5-1: deny while true + if false shift + $1", "deny", mk('run() { while true; do if false; then shift; fi; "$1"; break; done; }; run mix echo'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-1: deny while : + case -v shift / * $@ break", "deny", mk('run() { while :; do case "$1" in -v) shift;; *) "$@"; break;; esac; done; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-1: deny while $# -gt 0 + case -v shift / * $@ return", "deny", mk('run() { while [ $# -gt 0 ]; do case "$1" in -v) shift ;; *) "$@"; return ;; esac; done; }; run mix test'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-1: deny while : + if -v shift continue + $@ break", "deny", mk('run() { while :; do if [ "$1" = -v ]; then shift; continue; fi; "$@"; break; done; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-1: deny for loop + if -v shift + $@", "deny", mk('run() { for i in 1 2; do if [ "$1" = -v ]; then shift; fi; "$@"; done; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-1: deny while cd $1; shift; break; done; $@ into repo_a from repo_b", "deny", mk(f'run() {{ while true; do cd "$1"; shift; break; done; "$@"; }}; run {repo_a} mix test', cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r5-1: deny && while case shift / * $@", "deny", mk('run() { true && while :; do case "$1" in -v) shift;; *) "$@"; break;; esac; done; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-1: allow benign while case -v shift / * $@ return", "allow", mk('run() { while [ $# -gt 0 ]; do case "$1" in -v) shift ;; *) "$@"; return ;; esac; done; }; run -v echo ok'), INTERACTIVE_CLI)
+
+# R5-2: Refresh cond_paths at every then in if/elif/else
+check("r5-2: deny elif shift && false carries into else $@", "deny", mk('run() { if false; then :; elif shift && false; then :; else "$@"; fi; }; run echo az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-2: deny elif shift; [ $1 = b ] carries into else $@", "deny", mk('run() { if [ "$1" = a ]; then :; elif shift; [ "$1" = b ]; then :; else "$@"; fi; }; run x mix test'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-2: deny chained elif shift && false carries cumulatively into else $@", "deny", mk('run() { if false; then :; elif shift && false; then :; elif shift && false; then :; else "$@"; fi; }; run a b mix test'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-2: allow elif shift && false shifts past mix to benign else $@", "allow", mk('run() { if false; then :; elif shift && false; then :; else "$@"; fi; }; run mix echo ok'), INTERACTIVE_CLI)
+
+# R5-3: Scope shift-overflow denial to guarded repos / directory-changing bodies
+check("r5-3: allow overflow while shift loop in unguarded repo_b without dir change", "allow", mk('run() { while [ $# -gt 0 ]; do echo "$1"; shift; done; }; run a b c d e f g', cwd=repo_b), INTERACTIVE_CLI)
+check("r5-3: deny overflow while shift loop in guarded repo_a", "deny", mk('run() { while [ $# -gt 0 ]; do echo "$1"; shift; done; }; run a b c d e f g', cwd=repo_a), INTERACTIVE_CLI, "shift exploration limit")
+check("r5-3: deny overflow while shift loop with cd in unguarded repo_b", "deny", mk(f'run() {{ while [ "$1" = skip ]; do shift; done; cd "$1"; shift; "$@"; }}; run skip skip skip skip skip skip {repo_a} mix test', cwd=repo_b), INTERACTIVE_CLI, "shift exploration limit")
+check("r5-3: deny overflow while shift loop with pushd in unguarded repo_b", "deny", mk(f'run() {{ while [ "$1" = skip ]; do shift; done; pushd "$1"; shift; "$@"; }}; run skip skip skip skip skip skip {repo_a} mix test', cwd=repo_b), INTERACTIVE_CLI, "shift exploration limit")
+
+# R5-4: Negated ! return status channel (Zsh returns 0, Bash returns 1 -> 'both')
+check("r5-4: deny f() { ! return 1; }; f && az group delete", "deny", mk('f() { ! return 1; }; f && az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-4: deny f() { ! return 0; }; f || az group delete", "deny", mk('f() { ! return 0; }; f || az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-4: deny f() { ! { return 1; }; }; f && az group delete", "deny", mk('f() { ! { return 1; }; }; f && az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-4: deny f() { case x in x) ! return 1;; esac; }; f && az group delete", "deny", mk('f() { case x in x) ! return 1;; esac; }; f && az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-4: allow f() { cd repo_b || ! ! return 1; }; f && mix test from repo_a", "allow", mk(f'f() {{ cd {repo_b} || ! ! return 1; }}; f && mix test', cwd=repo_a), INTERACTIVE_CLI)
+
+# R5-5: Embedded process substitution inside an unquoted word
+check("r5-5: deny shift + $@ after --vars=<(echo b)", "deny", mk('run() { shift; "$@"; }; run --vars=<(echo b) az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-5: deny shift + $@ after --log=>(cat)", "deny", mk('run() { shift; "$@"; }; run --log=>(cat) mix test'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-5: deny shift + $@ after mixed-quote \"--vars=\"<(echo b)", "deny", mk('run() { shift; "$@"; }; run "--vars="<(echo b) mix test'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-5: deny shift + $@ after double embedded --vars=<(echo a)<(echo b)", "deny", mk('run() { shift; "$@"; }; run --vars=<(echo a)<(echo b) az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r5-5: deny $2 after embedded --vars=<(echo \"hi ) there\")", "deny", mk('run() { "$2"; }; run --vars=<(echo "hi ) there") mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r5-5: allow shift + $@ after --vars=<(echo b) with benign cmd", "allow", mk('run() { shift; "$@"; }; run --vars=<(echo b) echo ok'), INTERACTIVE_CLI)
+
 # 4. Data commands, heredocs, comment stripping, allowlists
 check("allow rg mention", "allow", mk("rg 'mix ecto.drop' docs/"), INTERACTIVE_CLI)
 check("allow git commit -m", "allow", mk("git commit -m 'never run mix ecto.drop'"), INTERACTIVE_CLI)
