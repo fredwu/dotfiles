@@ -872,8 +872,117 @@ assert d_opt_replaced["EDITOR"] == "nvim" and d_opt_replaced["GIT_SSH_COMMAND"] 
 nested_opt_clear_cmd = 'DOTFILES_KEEP_INTERACTIVE_ENV=1 zsh -c ' + shlex.quote(DUMP_CMD)
 d_opt_cleared = run_zsh([], {"ANTIGRAVITY_AGENT": "1", "SHLVL": "0"}, cmd=nested_opt_clear_cmd)
 assert d_opt_cleared["EDITOR"] == "nvim" and d_opt_cleared["GIT_SSH_COMMAND"] is None, d_opt_cleared
+
+# 4. Agent-only `setopt nonomatch` vs human / opt-out `setopt nomatch`
+def run_zsh_raw(args, extra_env=None, cmd="", use_pty=False):
+    env = dict(BASE_CLEAN)
+    if extra_env:
+        env.update(extra_env)
+    argv = ["zsh", *args, "-c", cmd]
+    if not use_pty:
+        p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=15)
+        return p.returncode, p.stdout, p.stderr
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    chunks = []
+    deadline = time.monotonic() + 15.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            proc.kill()
+            os.close(master)
+            raise AssertionError(f"PTY zsh timed out: {argv}")
+        r, _, _ = select.select([master], [], [], min(0.2, remaining))
+        if r:
+            try:
+                data = os.read(master, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            break
+    os.close(master)
+    rc = proc.wait(timeout=5)
+    out = b"".join(chunks).decode("utf-8", errors="replace")
+    return rc, out, ""
+
+glob_cmd = "echo /nonexistent_dotfiles_glob_*"
+for marker in [{"CLAUDECODE": "1"}, {"CODEX_THREAD_ID": "t-1"}, {"ANTIGRAVITY_AGENT": "1"}]:
+    rc, out, err = run_zsh_raw([], marker, cmd=glob_cmd)
+    assert rc == 0 and out.strip() == "/nonexistent_dotfiles_glob_*", (marker, rc, out, err)
+
+# Marker-free human shell and DOTFILES_KEEP_INTERACTIVE_ENV=1 opt-out keep zsh `nomatch` error
+for label, extra in [
+    ("human-nomatch", {}),
+    ("opt-out-direct-nomatch", {"CLAUDECODE": "1", "DOTFILES_KEEP_INTERACTIVE_ENV": "1"}),
+]:
+    rc, out, err = run_zsh_raw([], extra, cmd=glob_cmd)
+    assert rc != 0 and "no matches found" in err, (label, rc, out, err)
+
+rc_nested_opt, out_nested_opt, err_nested_opt = run_zsh_raw(
+    [],
+    {"CLAUDECODE": "1", "SHLVL": "0"},
+    cmd="DOTFILES_KEEP_INTERACTIVE_ENV=1 zsh -c " + shlex.quote(glob_cmd),
+)
+assert rc_nested_opt != 0 and "no matches found" in err_nested_opt, (rc_nested_opt, out_nested_opt, err_nested_opt)
+
+# 5. Neutralizing conflicting single-letter aliases (q/p/r) for agent shells & marker-free snapshots
+#    while keeping human interactive aliases untouched.
+prezto_dir = os.path.join(home, ".zprezto")
+os.makedirs(prezto_dir, exist_ok=True)
+with open(os.path.join(prezto_dir, "init.zsh"), "w", encoding="utf-8") as f:
+    f.write("alias p='${(z)PAGER}'\n")
+
+# Interactive agent shell (`CLAUDECODE=1 zsh -i`) defines and invokes q/p/r functions cleanly
+fn_cmd = "q() { echo ok-q; }; p() { echo ok-p; }; r() { echo ok-r; }; printf '__FN__%s,%s,%s\\n' \"$(q)\" \"$(p)\" \"$(r)\""
+rc_ag_i, out_ag_i, _ = run_zsh_raw(["-i"], {"CLAUDECODE": "1"}, cmd=fn_cmd, use_pty=True)
+assert rc_ag_i == 0 and "__FN__ok-q,ok-p,ok-r" in out_ag_i, (rc_ag_i, out_ag_i)
+
+# Interactive human shell (`zsh -i`, marker-free) keeps q/p/r aliases intact
+human_alias_cmd = "printf '__ALIASES__q=%s|p=%s|r=%s\\n' \"${aliases[q]:-}\" \"${aliases[p]:-}\" \"${aliases[r]:-}\""
+rc_hu_i, out_hu_i, _ = run_zsh_raw(["-i"], {}, cmd=human_alias_cmd, use_pty=True)
+assert rc_hu_i == 0, (rc_hu_i, out_hu_i)
+assert "q=bundle exec rake quality" in out_hu_i and "p=${(z)PAGER}" in out_hu_i and "r=bundle exec rails" in out_hu_i, out_hu_i
+
+# Marker-free snapshot fixture (simulates Codex/Claude snapshot captured without agent env markers)
+snapshot_path = os.path.join(home, "marker-free-snapshot.sh")
+with open(snapshot_path, "w", encoding="utf-8") as f:
+    f.write(
+        "# Snapshot file captured in marker-free interactive human shell\n"
+        "unalias -a 2>/dev/null || true\n"
+        "setopt autopushd\n"
+        "setopt pushdignoredups\n"
+        "setopt pushdtohome\n"
+        "alias -- g='git'\n"
+        "alias -- p='${(z)PAGER}'\n"
+        "alias -- q='bundle exec rake quality'\n"
+        "alias -- r='bundle exec rails'\n"
+    )
+
+snap_agent_cmd = (
+    f"source {shlex.quote(snapshot_path)}\n"
+    "q() { echo snap-q; }\n"
+    "p() { echo snap-p; }\n"
+    "r() { echo snap-r; }\n"
+    "printf '__SNAP__%s,%s,%s|g=%s|glob=%s\\n' \"$(q)\" \"$(p)\" \"$(r)\" \"${aliases[g]:-}\" \"$(echo /nonexistent_snap_glob_*)\"\n"
+)
+for marker in [{"CODEX_THREAD_ID": "t-snap"}, {"CLAUDECODE": "1"}]:
+    rc_s, out_s, err_s = run_zsh_raw([], marker, cmd=snap_agent_cmd)
+    assert rc_s == 0, (marker, rc_s, out_s, err_s)
+    assert "__SNAP__snap-q,snap-p,snap-r|g=git|glob=/nonexistent_snap_glob_*" in out_s, (marker, out_s, err_s)
+
+# Marker-free human shell restoring the same snapshot retains q/p/r aliases and nomatch
+snap_human_cmd = (
+    f"source {shlex.quote(snapshot_path)}\n"
+    "printf '__HSNAP__q=%s|p=%s|r=%s\\n' \"${aliases[q]:-}\" \"${aliases[p]:-}\" \"${aliases[r]:-}\"\n"
+)
+rc_hs, out_hs, err_hs = run_zsh_raw([], {}, cmd=snap_human_cmd)
+assert rc_hs == 0 and "q=bundle exec rake quality|p=${(z)PAGER}|r=bundle exec rails" in out_hs, (rc_hs, out_hs, err_hs)
 PY
-  finish_test "agent Zsh env, PATH, startup safety, and opt-out boundaries"
+  finish_test "agent Zsh env, PATH, startup safety, nonomatch, alias neutralization, and opt-out boundaries"
 }
 
 test_timeout_kill_grace_terminates_descendants() {
@@ -1506,6 +1615,7 @@ printf '1..%d\n' "$TESTS_RUN"
 
 new_home
 suite_status=0
+bash "$TEST_ROOT/ai/hooks/test_pre_tool_guard.sh" || suite_status=1
 bash "$TEST_ROOT/install/tests/skillshare-phase1.sh" || suite_status=1
 for suite in home-guard runtime sync plugin; do
   suite_files=("$TEST_ROOT/install/tests/skillshare-$suite"*.test.js)
