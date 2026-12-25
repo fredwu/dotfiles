@@ -130,7 +130,78 @@ SOURCE_INSPECT_GIT_SUBCMDS = frozenset(
     }
 )
 RE_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-RE_SHELL_SPLIT = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Quote-aware shell splitter respecting '...', "...", and \\ escapes.
+    Splits on unquoted \\n, ;, &&, ||, |&, |, and background & (preserving >& / <& / &>).
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(cmd)
+    in_sq = False
+    in_dq = False
+    esc = False
+
+    def flush() -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg:
+            segments.append(seg)
+
+    while i < n:
+        ch = cmd[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch in ("\n", ";"):
+                flush()
+                i += 1
+                continue
+            if ch == "&":
+                if i + 1 < n and cmd[i + 1] == "&":
+                    flush()
+                    i += 2
+                    continue
+                prev_c = cmd[i - 1] if i > 0 else ""
+                next_c = cmd[i + 1] if i + 1 < n else ""
+                if prev_c in (">", "<") or next_c == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                flush()
+                i += 1
+                continue
+            if ch == "|":
+                flush()
+                if i + 1 < n and cmd[i + 1] in ("|", "&"):
+                    i += 2
+                else:
+                    i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    flush()
+    return segments
 
 
 def _unwrap_shell_cmd_input(cmd_input: str) -> str:
@@ -220,7 +291,7 @@ def is_source_inspection_command(cmd_input: str) -> bool:
     inner = _unwrap_shell_cmd_input(cmd_input)
     if not inner:
         return False
-    segments = [seg for seg in RE_SHELL_SPLIT.split(inner) if seg.strip()]
+    segments = _split_shell_segments(inner)
     if not segments:
         return False
     saw_non_cd = False
@@ -363,37 +434,35 @@ def _payload_exit_kind(status: bytes, payload: bytes) -> str:
 
 
 def has_failure_candidate(status: bytes, payload: bytes) -> bool:
-    """Fast bytes pre-filter aligned 1:1 with every failure pattern in `classify_failures`."""
+    """Fast case-insensitive bytes pre-filter aligned 1:1 with every failure pattern in `classify_failures`."""
+    pl = payload.lower()
     if (
-        b"no matches found:" in payload
-        or b"53300" in payload
-        or b"oo many clients" in payload
-        or b"onnection not available" in payload
-        or b"heckout timeout" in payload
-        or b"pool_size" in payload
-        or b"eaddrinuse" in payload
-        or b"EADDRINUSE" in payload
-        or b"aiting for lock on the build directory" in payload
-        or b"mise ERROR" in payload
-        or b"mise error" in payload
+        b"no matches found:" in pl
+        or b"53300" in pl
+        or b"too many clients" in pl
+        or b"connection not available" in pl
+        or b"checkout timeout" in pl
+        or b"pool_size" in pl
+        or b"eaddrinuse" in pl
+        or b"waiting for lock on the build directory" in pl
+        or b"mise error" in pl
     ):
         return True
     ec_kind = _payload_exit_kind(status, payload)
     if ec_kind == "success":
         return False
-    if b"PreToolUse" in payload or b"BeforeTool" in payload:
+    if b"pretooluse" in pl or b"beforetool" in pl:
         return True
     if ec_kind == "failed" and (
-        b"annot determine target directory" in payload
-        or b"BLOCKED:" in payload
-        or b"blocked:" in payload
-        or b"locked by " in payload
-        or b"pre-tool-guard" in payload
-        or b"[hang-" in payload
-        or b"[ask-" in payload
-        or b"[require-" in payload
-        or b"[deny-" in payload
-        or b"[block-" in payload
+        b"cannot determine target directory" in pl
+        or b"blocked:" in pl
+        or b"blocked by " in pl
+        or b"pre-tool-guard" in pl
+        or b"[hang-" in pl
+        or b"[ask-" in pl
+        or b"[require-" in pl
+        or b"[deny-" in pl
+        or b"[block-" in pl
     ):
         return True
     return False

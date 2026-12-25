@@ -912,14 +912,18 @@ def split_top_level(cmd):
                     buf.clear()
                     if is_func_subshell_open:
                         lead_kw = m_func_prefix.group(1)
-                        if lead_kw in ("if", "then", "elif", "else", "do", "while", "until"):
+                        if lead_kw == "!":
+                            items.append(["cmd", "!", prev_op, "negate_prefix"])
+                        elif lead_kw in ("if", "then", "elif", "else", "do", "while", "until"):
                             items.append(["cmd", lead_kw, prev_op, None])
                             prev_op = None
                         names_raw = m_func_prefix.group(2) or m_func_prefix.group(3) or ""
                         func_names = tuple(names_raw.split())
                         items.append(["funcdef", (func_names, inner, True), prev_op, None])
                     else:
-                        if prefix_str in ("if", "then", "elif", "else", "do", "while", "until"):
+                        if prefix_str == "!":
+                            items.append(["cmd", "!", prev_op, "negate_prefix"])
+                        elif prefix_str in ("if", "then", "elif", "else", "do", "while", "until"):
                             items.append(["cmd", prefix_str, prev_op, None])
                             prev_op = None
                         if inner:
@@ -975,14 +979,18 @@ def split_top_level(cmd):
                     buf.clear()
                     if m_func_prefix is not None:
                         lead_kw = m_func_prefix.group(1)
-                        if lead_kw in ("if", "then", "elif", "else", "do", "while", "until"):
+                        if lead_kw == "!":
+                            items.append(["cmd", "!", prev_op, "negate_prefix"])
+                        elif lead_kw in ("if", "then", "elif", "else", "do", "while", "until"):
                             items.append(["cmd", lead_kw, prev_op, None])
                             prev_op = None
                         names_raw = m_func_prefix.group(2) or m_func_prefix.group(3) or ""
                         func_names = tuple(names_raw.split())
                         items.append(["funcdef", (func_names, inner, False), prev_op, None])
                     else:
-                        if prefix_str in ("if", "then", "elif", "else", "do", "while", "until"):
+                        if prefix_str == "!":
+                            items.append(["cmd", "!", prev_op, "negate_prefix"])
+                        elif prefix_str in ("if", "then", "elif", "else", "do", "while", "until"):
                             items.append(["cmd", prefix_str, prev_op, None])
                             prev_op = None
                         if inner:
@@ -1423,35 +1431,71 @@ def _expand_cmd_head_rich(rt, cwd, oldpwd, shell_vars):
     return [exp]
 
 
-def _unwrap_shell_script_tokens(tokens):
-    """If `tokens` invokes a shell binary on a script file (not `-c` / stdin), return the script tokens, else None."""
+def _strip_redirections_from_tokens(tokens, rich_tokens=None):
+    """Return a copy of `tokens` with unquoted shell redirections removed."""
+    n = len(tokens)
+    rts = rich_tokens if (rich_tokens is not None and len(rich_tokens) == n) else None
+    out = []
+    i = 0
+    while i < n:
+        rstep = _rich_redirection_step(rts, i) if rts is not None else _token_redirection_step(tokens, i)
+        if rstep:
+            i += rstep
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def _parse_shell_invocation(tokens, rich_tokens=None):
+    """Parse `sh`/`bash`/`zsh` invocation after stripping unquoted redirections.
+    Returns dict `{mode: 'script'|'c'|'stdin', script_tokens, c_cmd}` or None if not a shell binary.
+    """
     if not tokens or os.path.basename(tokens[0]) not in SHELL_BINARIES:
         return None
+    clean = [tokens[0]] + _strip_redirections_from_tokens(
+        tokens[1:], rich_tokens=(rich_tokens[1:] if (rich_tokens is not None and len(rich_tokens) == len(tokens)) else None)
+    )
     i = 1
-    n = len(tokens)
+    n = len(clean)
     reads_stdin = False
-    shell_arg_opts = ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
     while i < n:
-        t = tokens[i]
-        if t == "--":
+        t = clean[i]
+        if t in ("--", "-", "+"):
             i += 1
             break
-        if t in shell_arg_opts:
+        if t in ("--rcfile", "--init-file"):
             i += 2
             continue
-        if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
-            return None
-        if t == "-s" or (t.startswith("-") and not t.startswith("--") and "s" in t[1:]):
-            reads_stdin = True
+        if t.startswith("--"):
             i += 1
             continue
-        if t.startswith("-") or t.startswith("+"):
-            i += 1
+        if (t.startswith("-") or t.startswith("+")) and len(t) > 1:
+            flags = t[1:]
+            o_count = sum(1 for ch in flags if ch in ("o", "O"))
+            if t.startswith("-") and "c" in flags:
+                c_idx = i + 1 + o_count
+                return {
+                    "mode": "c",
+                    "script_tokens": None,
+                    "c_cmd": clean[c_idx] if c_idx < n else None,
+                }
+            if t.startswith("-") and "s" in flags:
+                reads_stdin = True
+            i += 1 + o_count
             continue
         break
     if reads_stdin or i >= n:
+        return {"mode": "stdin", "script_tokens": None, "c_cmd": None}
+    return {"mode": "script", "script_tokens": clean[i:], "c_cmd": None}
+
+
+def _unwrap_shell_script_tokens(tokens, rich_tokens=None):
+    """If `tokens` invokes a shell binary on a script file (not `-c` / stdin), return the script tokens, else None."""
+    parsed = _parse_shell_invocation(tokens, rich_tokens=rich_tokens)
+    if not parsed or parsed["mode"] != "script":
         return None
-    return tokens[i:]
+    return parsed["script_tokens"]
 
 
 def _record_env_assign(env_map, token, expansion_env, rich_token=None, cwd=None, oldpwd=None, shell_vars=None):
@@ -1470,10 +1514,17 @@ def _record_env_assign(env_map, token, expansion_env, rich_token=None, cwd=None,
 
     if leading_tilde:
         if is_home_tilde:
-            home = _lookup_shell_var("HOME", cwd, oldpwd, shell_vars)
-            if not home or not os.path.isabs(home):
+            # Handle Bash (ambient HOME) vs Zsh (preceding prefix HOME) divergence soundly.
+            homes = set()
+            amb_home = _lookup_shell_var("HOME", cwd, oldpwd, shell_vars)
+            homes.add(amb_home if (amb_home and os.path.isabs(amb_home)) else None)
+            if expansion_env and "HOME" in expansion_env:
+                for h in expansion_env["HOME"]:
+                    homes.add(h if (h and os.path.isabs(h)) else None)
+            if None in homes or len(homes) != 1:
                 env_map[key] = set(env_map.get(key, ())) | {None}
                 return
+            home = next(iter(homes))
             val = home + val[1:]
         else:
             # Other unquoted tilde forms (`~user/...`, `~-`, `~+`, `~1`): unknown/fail-closed.
@@ -1509,9 +1560,9 @@ def _record_env_assign(env_map, token, expansion_env, rich_token=None, cwd=None,
     env_map[key] = {val}
 
 
-def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldpwd=None, shell_vars=None, rich_tokens=None):
+def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldpwd=None, shell_vars=None, rich_tokens=None, return_rts=False):
     """Unwrap env assignments, leading redirections, tracked command-head vars, and exec wrappers.
-    Returns (tokens, wrappers_seen, env_map, effective_cwd, err).
+    Returns (tokens, wrappers_seen, env_map, effective_cwd, err) or 6-tuple with remaining rich_tokens when return_rts=True.
     """
     wrappers = set(inherited_wrappers or ())
     expansion_env = {k: set(v) for k, v in (inherited_env or {}).items()}
@@ -1521,6 +1572,11 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
     idx = 0
     n = len(tokens)
     rts = list(rich_tokens) if (rich_tokens is not None and len(rich_tokens) == n) else None
+
+    def _ret_u(toks_out, err_out=None, rts_out=None):
+        if return_rts:
+            return toks_out, wrappers, env_map, eff_cwd, err_out, rts_out
+        return toks_out, wrappers, env_map, eff_cwd, err_out
 
     def _resolve_wrapper_dir(base_dir, arg_idx, attached_val=None):
         if attached_val is not None:
@@ -1589,7 +1645,7 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
                 if t == "-C" and idx + 1 < n:
                     resolved = _resolve_wrapper_dir(eff_cwd, idx + 1)
                     if not resolved:
-                        return [], wrappers, env_map, eff_cwd, "Cannot determine execution directory for `env -C`."
+                        return _ret_u([], "Cannot determine execution directory for `env -C`.")
                     eff_cwd = resolved
                     idx += 2
                     continue
@@ -1772,7 +1828,7 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
                     continue
                 break
             if sudo_shell and idx >= n:
-                return ["sh"], wrappers, env_map, eff_cwd, None
+                return _ret_u(["sh"], None, [[("sh", "u")]])
             continue
 
         if base in SIMPLE_WRAPPERS:
@@ -1804,21 +1860,21 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
                 if t in ("-C", "--cd") and j + 1 < n:
                     resolved = _resolve_wrapper_dir(mise_cwd, j + 1)
                     if not resolved:
-                        return [], wrappers, env_map, eff_cwd, "Cannot determine execution directory for `mise -C`."
+                        return _ret_u([], "Cannot determine execution directory for `mise -C`.")
                     mise_cwd = resolved
                     j += 2
                     continue
                 if t.startswith("-C="):
                     resolved = _resolve_wrapper_dir(mise_cwd, j, attached_val=t[3:])
                     if not resolved:
-                        return [], wrappers, env_map, eff_cwd, "Cannot determine execution directory for `mise -C`."
+                        return _ret_u([], "Cannot determine execution directory for `mise -C`.")
                     mise_cwd = resolved
                     j += 1
                     continue
                 if t.startswith("--cd="):
                     resolved = _resolve_wrapper_dir(mise_cwd, j, attached_val=t[5:])
                     if not resolved:
-                        return [], wrappers, env_map, eff_cwd, "Cannot determine execution directory for `mise --cd`."
+                        return _ret_u([], "Cannot determine execution directory for `mise --cd`.")
                     mise_cwd = resolved
                     j += 1
                     continue
@@ -1841,7 +1897,7 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
                     if t in ("-C", "--cd") and idx + 1 < n:
                         resolved = _resolve_wrapper_dir(eff_cwd, idx + 1)
                         if not resolved:
-                            return [], wrappers, env_map, eff_cwd, "Cannot determine execution directory for `mise exec -C`."
+                            return _ret_u([], "Cannot determine execution directory for `mise exec -C`.")
                         eff_cwd = resolved
                         idx += 2
                         continue
@@ -1862,7 +1918,7 @@ def unwrap_tokens(tokens, cwd, inherited_wrappers=None, inherited_env=None, oldp
 
         break
 
-    return tokens[idx:], wrappers, env_map, eff_cwd, None
+    return _ret_u(tokens[idx:], None, (rts[idx:] if rts is not None else None))
 
 
 def is_data_command(tokens):
@@ -1970,7 +2026,7 @@ def split_tmux_send_keys(args):
     return target, lines, None
 
 
-def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, heredoc_map=None, stdin_heredocs=None):
+def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, heredoc_map=None, stdin_heredocs=None, rich_tokens=None):
     """Extract list of (payload_cmd, payload_cwd, inherited_wrappers, error_reason, child_stdin_heredocs)."""
     if not tokens:
         return []
@@ -1984,47 +2040,24 @@ def extract_subpayloads(tokens, cwd, prev_op, wrappers, attached_heredocs=None, 
         shell_wrappers = {w for w in wrappers if w != "timeout_kill"}
         if "timeout_kill_group" in shell_wrappers:
             shell_wrappers.add("timeout_kill")
-        i = 1
-        found_c = False
-        has_script_file = False
-        reads_stdin_flag = False
-        shell_arg_opts = ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
-        while i < len(tokens):
-            t = tokens[i]
-            if t == "--":
-                if not reads_stdin_flag and i + 1 < len(tokens):
-                    has_script_file = True
-                break
-            if t in shell_arg_opts:
-                i += 2
-                continue
-            if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
-                found_c = True
-                if i + 1 < len(tokens):
-                    results.append((tokens[i + 1], cwd, shell_wrappers, None, effective_stdin))
-                break
-            if t == "-s" or (t.startswith("-") and not t.startswith("--") and "s" in t[1:]):
-                reads_stdin_flag = True
-                i += 1
-                continue
-            if t.startswith("-") or t.startswith("+"):
-                i += 1
-                continue
-            if not reads_stdin_flag:
-                has_script_file = True
-            break
-        if not found_c and not has_script_file and effective_stdin and heredoc_map:
-            for tok in effective_stdin:
-                entry = heredoc_map.get(tok)
-                body = entry["body"] if isinstance(entry, dict) else (entry or "")
-                if body.strip():
-                    results.append((body, cwd, shell_wrappers, None, None))
-        if not found_c and not has_script_file and not effective_stdin and prev_op in ("|", "|&"):
-            # Piped input into sh/bash/zsh cannot be safely inspected in a guarded repo
-            if load_policy(find_git_root(cwd), {}):
-                results.append(
-                    (None, None, None, f"Piping commands into `{base}` is blocked in guarded repositories.", None)
-                )
+        parsed_shell = _parse_shell_invocation(tokens, rich_tokens=rich_tokens)
+        mode = parsed_shell["mode"] if parsed_shell else "stdin"
+        if mode == "c":
+            if parsed_shell["c_cmd"] is not None:
+                results.append((parsed_shell["c_cmd"], cwd, shell_wrappers, None, effective_stdin))
+        elif mode == "stdin":
+            if effective_stdin and heredoc_map:
+                for tok in effective_stdin:
+                    entry = heredoc_map.get(tok)
+                    body = entry["body"] if isinstance(entry, dict) else (entry or "")
+                    if body.strip():
+                        results.append((body, cwd, shell_wrappers, None, None))
+            elif not effective_stdin and prev_op in ("|", "|&"):
+                # Piped input into sh/bash/zsh cannot be safely inspected in a guarded repo
+                if load_policy(find_git_root(cwd), {}):
+                    results.append(
+                        (None, None, None, f"Piping commands into `{base}` is blocked in guarded repositories.", None)
+                    )
         return results
 
     if base == "eval" and len(tokens) > 1:
@@ -2843,25 +2876,32 @@ def evaluate_hang_guardrails(tokens, wrappers, raw_segment, prev_op, next_op, ha
     return None
 
 
-def evaluate_policy(tokens, wrappers, raw_segment, policy, env_map=None, extra_cmd_strs=None):
+def evaluate_policy(tokens, wrappers, raw_segment, policy, env_map=None, extra_cmd_strs=None, rich_tokens=None):
     """Returns (decision, reason) or None."""
     if not policy or not tokens:
         return None
 
     unwrapped_str = " ".join(tokens)
     candidate_strs = [unwrapped_str]
-    script_toks = _unwrap_shell_script_tokens(tokens)
+    allow_candidates = [unwrapped_str]
+    script_toks = _unwrap_shell_script_tokens(tokens, rich_tokens=rich_tokens)
     if script_toks:
         script_str = " ".join(script_toks)
         if script_str not in candidate_strs:
             candidate_strs.append(script_str)
+        if script_str not in allow_candidates:
+            allow_candidates.append(script_str)
         base_script_str = f"{os.path.basename(tokens[0])} {script_str}"
         if base_script_str not in candidate_strs:
             candidate_strs.append(base_script_str)
+        if base_script_str not in allow_candidates:
+            allow_candidates.append(base_script_str)
     if extra_cmd_strs:
         for s in extra_cmd_strs:
             if s and s not in candidate_strs:
                 candidate_strs.append(s)
+            if s and s not in allow_candidates:
+                allow_candidates.append(s)
 
     db_env_tokens = []
     for k, vals in (env_map or {}).items():
@@ -2870,6 +2910,8 @@ def evaluate_policy(tokens, wrappers, raw_segment, policy, env_map=None, extra_c
                 if v:
                     db_env_tokens.extend(v.split())
     clean_raw = strip_unquoted_comment(raw_segment)
+    if clean_raw and clean_raw not in allow_candidates:
+        allow_candidates.append(clean_raw)
     data_cmd = is_data_command(tokens)
     best = None
 
@@ -2882,7 +2924,7 @@ def evaluate_policy(tokens, wrappers, raw_segment, policy, env_map=None, extra_c
 
     for rule in policy["rules"]:
         allow_res = rule["allow_res"]
-        if any(rx.search(unwrapped_str) or rx.search(clean_raw) for rx in allow_res):
+        if any(rx.search(cand) for rx in allow_res for cand in allow_candidates):
             continue
 
         matched = False
@@ -3147,7 +3189,7 @@ def _apply_var_assignments(assign_rts, states, var_map, exported_vars=None, mark
     return cur_states
 
 
-def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invalidate_only=False):
+def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invalidate_only=False, defined_funcs=None):
     """Handle variable-mutating builtins (`export`, `local`, `typeset`, `declare`, `readonly`,
     `unset`, `read`, `vared`, `mapfile`, `readarray`, `getopts`, `printf -v`, `let`, `((...))`).
     Returns `(handled_no_external_cmd: bool, updated_states)`.
@@ -3207,44 +3249,65 @@ def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invali
     if head == "unset":
         idx = 0
         unset_func = False
+        unset_var = False
         while idx < len(args):
             a = args[idx]
             if a == "--":
                 idx += 1
                 break
             if a.startswith("-") and len(a) > 1:
-                if "f" in a[1:] and "v" not in a[1:]:
+                if "f" in a[1:]:
                     unset_func = True
+                if "v" in a[1:]:
+                    unset_var = True
                 idx += 1
                 continue
             break
-        if not unset_func:
+        if unset_func and not unset_var:
+            if defined_funcs is not None:
+                for rt, a in zip(args_rts[idx:], args[idx:]):
+                    if _rich_has_expandable_dollar_or_bt(rt):
+                        for fn_k in defined_funcs:
+                            defined_funcs[fn_k]["maybe"] = True
+                    elif a in defined_funcs:
+                        if invalidate_only:
+                            defined_funcs[a]["maybe"] = True
+                        else:
+                            defined_funcs.pop(a, None)
+        else:
             for rt, a in zip(args_rts[idx:], args[idx:]):
                 if _rich_has_expandable_dollar_or_bt(rt) or not IDENT_RE.match(a):
                     _invalidate_all_vars(var_map)
                     states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
+                    if not unset_var and defined_funcs is not None:
+                        for fn_k in defined_funcs:
+                            defined_funcs[fn_k]["maybe"] = True
                 else:
                     var_map[a] = None
                     if a == "OLDPWD":
                         states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
+                    if not unset_var and defined_funcs is not None and a in defined_funcs:
+                        defined_funcs[a]["maybe"] = True
         return True, states
 
     if head in ("read", "vared", "mapfile", "readarray", "getopts"):
         idx = 0
-        mutated_any = False
+        has_explicit_target = False
+        saw_dynamic_target = False
 
-        def _invalidate_cand(cand_rt, cand_txt):
-            nonlocal states, mutated_any
+        def _invalidate_cand(cand_rt, cand_txt, explicit=False):
+            nonlocal states, has_explicit_target, saw_dynamic_target
             cand = cand_txt.split("?", 1)[0]
             if _rich_has_expandable_dollar_or_bt(cand_rt):
                 _invalidate_all_vars(var_map)
                 states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
-                mutated_any = True
+                saw_dynamic_target = True
             elif IDENT_RE.match(cand):
                 var_map[cand] = None
                 if cand == "OLDPWD":
                     states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
-                mutated_any = True
+                if explicit:
+                    has_explicit_target = True
 
         if head == "getopts":
             # `getopts optstring varname [args...]`
@@ -3265,7 +3328,8 @@ def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invali
             # Distinguish Bash+Zsh no-arg flags (`-r`, `-s`, `-e`, `-E`, `-q`, `-z`, `-A`) from
             # unambiguous arg-taking flags (`-d`, `-u`, `-N`, `-i`) and `-a array`.
             # For Bash/Zsh divergent or optional-arg or unknown flags (`-p`, `-k`, `-t`, `-n`, etc.),
-            # conservatively invalidate any following identifier token too.
+            # conservatively invalidate any following identifier token too WITHOUT counting it as an
+            # explicit target (so implicit `REPLY` is still invalidated when Bash treats it as a prompt/opt-arg).
             strict_arg_chars = {"d", "u", "N", "i"}
             no_arg_chars = {"r", "s", "e", "E", "q", "z", "A"}
             while idx < len(args):
@@ -3287,12 +3351,13 @@ def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invali
                                     var_map[rest_flag] = None
                                     if rest_flag == "OLDPWD":
                                         states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
+                                    has_explicit_target = True
                                 else:
                                     _invalidate_all_vars(var_map)
                                     states = _invalidate_oldpwd_and_stack(states, clear_oldpwd=True)
-                                mutated_any = True
+                                    saw_dynamic_target = True
                             elif idx + 1 < len(args):
-                                _invalidate_cand(args_rts[idx + 1], args[idx + 1])
+                                _invalidate_cand(args_rts[idx + 1], args[idx + 1], explicit=True)
                                 consumed_next = True
                             break
                         if ch in strict_arg_chars:
@@ -3304,14 +3369,14 @@ def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invali
                             ambiguous = True
                         break
                     if ambiguous and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
-                        _invalidate_cand(args_rts[idx + 1], args[idx + 1])
+                        _invalidate_cand(args_rts[idx + 1], args[idx + 1], explicit=False)
                         idx += 2
                     else:
                         idx += 2 if consumed_next else 1
                     continue
                 if a.startswith("--"):
                     if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
-                        _invalidate_cand(args_rts[idx + 1], args[idx + 1])
+                        _invalidate_cand(args_rts[idx + 1], args[idx + 1], explicit=False)
                         idx += 2
                     else:
                         idx += 1
@@ -3338,8 +3403,8 @@ def _record_builtin_var_mutation(cmd_rts, states, var_map, exported_vars, invali
                 break
 
         for rt, a in zip(args_rts[idx:], args[idx:]):
-            _invalidate_cand(rt, a)
-        if not mutated_any:
+            _invalidate_cand(rt, a, explicit=True)
+        if not has_explicit_target or saw_dynamic_target:
             var_map["MAPFILE" if head in ("mapfile", "readarray") else "REPLY"] = None
         return True, states
 
@@ -3418,7 +3483,11 @@ def _collect_loop_mutations(items, start_idx, known_funcs=None):
             mutated.update(pvars)
 
             raw_head = _rich_text(rts[0])
-            if raw_head == "case":
+            if raw_head == "case" or (
+                raw_head in ("then", "else", "do", "if", "elif", "while", "until", "!", "time")
+                and len(rts) >= 2
+                and _rich_text(rts[1]) == "case"
+            ):
                 case_depth += 1
             elif raw_head == "esac" and case_depth > 0:
                 case_depth -= 1
@@ -3482,6 +3551,232 @@ def _collect_loop_mutations(items, start_idx, known_funcs=None):
     return mutated, invalidate_all, has_dir_change
 
 
+POS_ARG_REF_RE = re.compile(r"\$(?:[@*1-9]|\{(?:[@*]|[1-9][0-9]*)(?:[^A-Za-z0-9_]|$))")
+
+
+def _sh_quote(s):
+    if not s:
+        return "''"
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", s):
+        return s
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def _dq_escape(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+
+
+def _substitute_func_pos_args(body, call_args):
+    """Substitute positional arguments (`$@`, `$*`, `$1`..`$N`, `${@:K}`) into a function body,
+    handling single/double quotes and sequential `shift` statements.
+    """
+    cur_args = list(call_args)
+    out = []
+    i = 0
+    n = len(body)
+    in_sq = False
+    in_dq = False
+    in_ansic = False
+    esc = False
+
+    def _resolve_pos(star_or_at, num_str, off_str, len_str, quoted_standalone, inside_dq):
+        if star_or_at:
+            start = max(0, int(off_str) - 1) if off_str else 0
+            sliced = cur_args[start : start + int(len_str)] if len_str else cur_args[start:]
+            if inside_dq:
+                return _dq_escape(" ".join(sliced))
+            if quoted_standalone:
+                if star_or_at == "@":
+                    return " ".join(_sh_quote(a) for a in sliced)
+                return _sh_quote(" ".join(sliced))
+            words = [w for a in sliced for w in a.split()]
+            return " ".join(_sh_quote(w) for w in words)
+        idx_num = int(num_str) - 1
+        val = cur_args[idx_num] if 0 <= idx_num < len(cur_args) else ""
+        if inside_dq:
+            return _dq_escape(val)
+        if quoted_standalone:
+            return _sh_quote(val)
+        words = val.split()
+        return " ".join(_sh_quote(w) for w in words)
+
+    re_dq_standalone = re.compile(
+        r'^"\$(?:([@*])|([1-9])|\{(?:([@*])|([1-9][0-9]*))(?::([0-9]+)(?::([0-9]+))?)?\})"'
+    )
+    re_pos_ref = re.compile(
+        r'^\$(?:([@*])|([1-9])|\{(?:([@*])|([1-9][0-9]*))(?::([0-9]+)(?::([0-9]+))?)?\})'
+    )
+    re_shift = re.compile(r"^shift(?:\s+([0-9]+))?(?=$|[\s;&|)}])")
+
+    while i < n:
+        ch = body[i]
+        if in_ansic:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_ansic = False
+            out.append(ch)
+            i += 1
+            continue
+        if esc:
+            esc = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            out.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "$" and i + 1 < n and body[i + 1] == "'":
+            in_ansic = True
+            out.append("$'")
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == '"':
+            m_st = re_dq_standalone.match(body[i:])
+            if m_st:
+                sa = m_st.group(1) or m_st.group(3)
+                ns = m_st.group(2) or m_st.group(4)
+                out.append(_resolve_pos(sa, ns, m_st.group(5), m_st.group(6), True, False))
+                i += m_st.end()
+                continue
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and in_dq:
+            in_dq = False
+            out.append(ch)
+            i += 1
+            continue
+        if not in_sq and ch == "$":
+            m_pr = re_pos_ref.match(body[i:])
+            if m_pr:
+                sa = m_pr.group(1) or m_pr.group(3)
+                ns = m_pr.group(2) or m_pr.group(4)
+                out.append(_resolve_pos(sa, ns, m_pr.group(5), m_pr.group(6), False, in_dq))
+                i += m_pr.end()
+                continue
+        if not in_sq and not in_dq and ch == "s" and (i == 0 or body[i - 1] in " \t;\n&|({"):
+            m_sh = re_shift.match(body[i:])
+            if m_sh:
+                cnt = int(m_sh.group(1)) if m_sh.group(1) else 1
+                cur_args = cur_args[cnt:]
+                out.append(":")
+                i += m_sh.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _clone_funcs(funcs):
+    if not funcs:
+        return {}
+    return {
+        k: {"defs": list(v["defs"]), "maybe": bool(v["maybe"])}
+        for k, v in funcs.items()
+    }
+
+
+def _merge_funcs(fa, fb):
+    merged = {}
+    for k in set(fa.keys()) | set(fb.keys()):
+        in_a = k in fa
+        in_b = k in fb
+        if in_a and in_b:
+            defs = list(dict.fromkeys(fa[k]["defs"] + fb[k]["defs"]))
+            merged[k] = {"defs": defs, "maybe": bool(fa[k]["maybe"] or fb[k]["maybe"])}
+        elif in_a:
+            merged[k] = {"defs": list(fa[k]["defs"]), "maybe": True}
+        else:
+            merged[k] = {"defs": list(fb[k]["defs"]), "maybe": True}
+    return merged
+
+
+def _merge_funcs_list(funcs_list):
+    if not funcs_list:
+        return {}
+    acc = _clone_funcs(funcs_list[0])
+    for fn in funcs_list[1:]:
+        acc = _merge_funcs(acc, fn)
+    return acc
+
+
+def _merge_branches(branches):
+    """Merge `(states, vars, funcs)` tuples across control-flow branches.
+    Unconditionally exited branches (`states == set()`) do not poison live branches.
+    """
+    live = [(st, vr, fn) for st, vr, fn in branches if st]
+    if not live:
+        if branches:
+            return set(), dict(branches[0][1]), _clone_funcs(branches[0][2])
+        return set(), {}, {}
+    merged_st = set()
+    for st, _vr, _fn in live:
+        merged_st |= st
+    merged_vr = _merge_vars_list([vr for _st, vr, _fn in live])
+    merged_fn = _merge_funcs_list([fn for _st, _vr, fn in live])
+    return merged_st, merged_vr, merged_fn
+
+
+def _leading_negation_parity(tokens):
+    """Return True if an odd number of leading `!` negation keywords precede the command."""
+    neg = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        w = tokens[i]
+        if w == "!":
+            neg = not neg
+            i += 1
+            continue
+        if w in ("if", "then", "elif", "else", "do", "while", "until"):
+            i += 1
+            continue
+        if w == "time":
+            i += 1
+            while i < n and tokens[i] in ("-p", "--"):
+                i += 1
+            continue
+        break
+    return neg
+
+
+def _exec_has_command(cmd_rts):
+    """Return True if `exec ...` invokes a command (replacing the shell) rather than redirections-only."""
+    i = 1
+    n = len(cmd_rts)
+    after_ddash = False
+    while i < n:
+        rstep = _rich_redirection_step(cmd_rts, i)
+        if rstep:
+            i += rstep
+            continue
+        t = _rich_text(cmd_rts[i])
+        if not after_ddash:
+            if t == "--":
+                after_ddash = True
+                i += 1
+                continue
+            if t == "-a":
+                i += 2
+                continue
+            if t in ("-c", "-l") or (t.startswith("-") and not t.startswith("--") and set(t[1:]) <= {"c", "l"}):
+                i += 1
+                continue
+        return True
+    return False
+
+
 def _eval_command(
     cmd,
     start_cwds,
@@ -3497,8 +3792,9 @@ def _eval_command(
     shell_vars=None,
     exported_vars=None,
     defined_funcs=None,
+    outer_loops=None,
 ):
-    """Evaluate `cmd` and return `(worst_decision_or_None, final_active_states, final_shell_vars)`."""
+    """Evaluate `cmd` and return `(worst_decision_or_None, final_active_states, final_shell_vars, final_funcs)`."""
     if start_states is not None:
         active_states = set(start_states)
     elif isinstance(start_cwds, str):
@@ -3508,19 +3804,31 @@ def _eval_command(
 
     active_vars = dict(shell_vars) if shell_vars is not None else {}
     cur_exported = set(exported_vars) if exported_vars is not None else set()
-    cur_funcs = dict(defined_funcs) if defined_funcs is not None else {}
+    cur_funcs = _clone_funcs(defined_funcs)
+
+    def _ret(dec):
+        return dec, active_states, active_vars, cur_funcs
 
     if depth > 6:
-        return ("deny", "Command nesting depth exceeded guardrail inspection limit."), active_states, active_vars
+        return _ret(("deny", "Command nesting depth exceeded guardrail inspection limit."))
 
     cond_true_states = None
     cond_true_vars = None
+    cond_true_funcs = None
     cond_false_states = None
     cond_false_vars = None
+    cond_false_funcs = None
     in_conditional = False
     list_start_states = set(active_states)
     list_start_vars = dict(active_vars)
     list_start_exported = set(cur_exported)
+    list_start_funcs = _clone_funcs(cur_funcs)
+    all_seen_states = set(active_states)
+    pipe_prev_op = None
+    pipe_pre_states = set(active_states)
+    pipe_pre_vars = dict(active_vars)
+    pipe_pre_funcs = _clone_funcs(cur_funcs)
+    pipeline_negated = False
     cf_stack = []
     worst = None
     total_loop_reentries = 0
@@ -3529,7 +3837,7 @@ def _eval_command(
     existing_heredocs = dict(heredoc_map or {})
     cleaned, local_heredocs, hd_err = strip_heredocs(norm, token_offset=len(existing_heredocs))
     if hd_err:
-        return ("deny", hd_err), active_states, active_vars
+        return _ret(("deny", hd_err))
 
     merged_heredocs = existing_heredocs
     merged_heredocs.update(local_heredocs)
@@ -3540,66 +3848,110 @@ def _eval_command(
         return {s[0] for s in active_states}
 
     def _flush_conditional():
-        nonlocal active_states, active_vars, cond_true_states, cond_true_vars, cond_false_states, cond_false_vars, in_conditional
+        nonlocal active_states, active_vars, cur_funcs
+        nonlocal cond_true_states, cond_true_vars, cond_true_funcs
+        nonlocal cond_false_states, cond_false_vars, cond_false_funcs, in_conditional
         if in_conditional:
-            active_states = cond_true_states | cond_false_states
-            active_vars = _merge_vars(cond_true_vars, cond_false_vars)
+            active_states, active_vars, cur_funcs = _merge_branches([
+                (cond_true_states, cond_true_vars, cond_true_funcs),
+                (cond_false_states, cond_false_vars, cond_false_funcs),
+            ])
             cond_true_states = None
             cond_true_vars = None
+            cond_true_funcs = None
             cond_false_states = None
             cond_false_vars = None
+            cond_false_funcs = None
             in_conditional = False
 
     def _reset_after_bg():
-        nonlocal active_states, active_vars, cur_exported, cond_true_states, cond_true_vars, cond_false_states, cond_false_vars, in_conditional
+        nonlocal active_states, active_vars, cur_exported, cur_funcs
+        nonlocal cond_true_states, cond_true_vars, cond_true_funcs
+        nonlocal cond_false_states, cond_false_vars, cond_false_funcs, in_conditional
         active_states = set(list_start_states)
         active_vars = dict(list_start_vars)
         cur_exported = set(list_start_exported)
+        cur_funcs = _clone_funcs(list_start_funcs)
         cond_true_states = None
         cond_true_vars = None
+        cond_true_funcs = None
         cond_false_states = None
         cond_false_vars = None
+        cond_false_funcs = None
         in_conditional = False
 
-    def _finish_segment(seg_prev_op, seg_next_op, pre_st, pre_vr, fail_mode="post"):
-        nonlocal cond_true_states, cond_true_vars, cond_false_states, cond_false_vars, in_conditional
+    def _finish_segment(seg_prev_op, seg_next_op, pre_st, pre_vr, pre_fn, fail_mode="post"):
+        nonlocal cond_true_states, cond_true_vars, cond_true_funcs
+        nonlocal cond_false_states, cond_false_vars, cond_false_funcs, in_conditional
+        nonlocal pipeline_negated
+        if seg_prev_op == "compound_redir":
+            return
+        # Treat an entire pipeline as a single AND-OR operand: do not flush or merge mid-pipeline.
+        if seg_next_op in ("|", "|&"):
+            return
+        negated = pipeline_negated
+        pipeline_negated = False
         if seg_next_op == "&":
             _reset_after_bg()
             return
+        eff_prev = pipe_prev_op if seg_prev_op in ("|", "|&") else seg_prev_op
+        eff_pre_st = pipe_pre_states if seg_prev_op in ("|", "|&") else pre_st
+        eff_pre_vr = pipe_pre_vars if seg_prev_op in ("|", "|&") else pre_vr
+        eff_pre_fn = pipe_pre_funcs if seg_prev_op in ("|", "|&") else pre_fn
         if seg_next_op in ("&&", "||") or in_conditional:
             post_st = set(active_states)
             post_vr = dict(active_vars)
+            post_fn = _clone_funcs(cur_funcs)
             if fail_mode == "pre":
-                fail_st = set(pre_st)
-                fail_vr = dict(pre_vr)
+                fail_st = set(eff_pre_st)
+                fail_vr = dict(eff_pre_vr)
+                fail_fn = _clone_funcs(eff_pre_fn)
             elif fail_mode == "both":
-                fail_st = set(pre_st) | post_st
-                fail_vr = _merge_vars(pre_vr, post_vr)
+                fail_st, fail_vr, fail_fn = _merge_branches([
+                    (eff_pre_st, eff_pre_vr, eff_pre_fn),
+                    (post_st, post_vr, post_fn),
+                ])
             else:
                 fail_st = post_st
                 fail_vr = post_vr
-            if not in_conditional:
-                cond_true_states = post_st
-                cond_true_vars = post_vr
-                cond_false_states = fail_st
-                cond_false_vars = fail_vr
-                in_conditional = True
-            elif seg_prev_op == "&&":
-                cond_true_states = post_st
-                cond_true_vars = post_vr
-                cond_false_states = cond_false_states | fail_st
-                cond_false_vars = _merge_vars(cond_false_vars, fail_vr)
-            elif seg_prev_op == "||":
-                cond_true_states = cond_true_states | post_st
-                cond_true_vars = _merge_vars(cond_true_vars, post_vr)
-                cond_false_states = fail_st
-                cond_false_vars = fail_vr
+                fail_fn = post_fn
+            if negated:
+                eff_true_st, eff_true_vr, eff_true_fn = fail_st, fail_vr, fail_fn
+                eff_false_st, eff_false_vr, eff_false_fn = post_st, post_vr, post_fn
             else:
-                # Defensive fallback if prev_op was not &&/||
-                cond_true_states = post_st
-                cond_true_vars = post_vr
-                cond_false_states = fail_st
-                cond_false_vars = fail_vr
+                eff_true_st, eff_true_vr, eff_true_fn = post_st, post_vr, post_fn
+                eff_false_st, eff_false_vr, eff_false_fn = fail_st, fail_vr, fail_fn
+            if not in_conditional:
+                cond_true_states = eff_true_st
+                cond_true_vars = eff_true_vr
+                cond_true_funcs = eff_true_fn
+                cond_false_states = eff_false_st
+                cond_false_vars = eff_false_vr
+                cond_false_funcs = eff_false_fn
+                in_conditional = True
+            elif eff_prev == "&&":
+                cond_true_states = eff_true_st
+                cond_true_vars = eff_true_vr
+                cond_true_funcs = eff_true_fn
+                cond_false_states, cond_false_vars, cond_false_funcs = _merge_branches([
+                    (cond_false_states, cond_false_vars, cond_false_funcs),
+                    (eff_false_st, eff_false_vr, eff_false_fn),
+                ])
+            elif eff_prev == "||":
+                cond_true_states, cond_true_vars, cond_true_funcs = _merge_branches([
+                    (cond_true_states, cond_true_vars, cond_true_funcs),
+                    (eff_true_st, eff_true_vr, eff_true_fn),
+                ])
+                cond_false_states = eff_false_st
+                cond_false_vars = eff_false_vr
+                cond_false_funcs = eff_false_fn
+            else:
+                cond_true_states = eff_true_st
+                cond_true_vars = eff_true_vr
+                cond_true_funcs = eff_true_fn
+                cond_false_states = eff_false_st
+                cond_false_vars = eff_false_vr
+                cond_false_funcs = eff_false_fn
             if seg_next_op not in ("&&", "||"):
                 _flush_conditional()
 
@@ -3810,9 +4162,55 @@ def _eval_command(
             "is_cond_loop": loop_kw in ("while", "until"),
             "entry_states": set(active_states),
             "entry_vars": dict(active_vars),
+            "entry_funcs": _clone_funcs(cur_funcs),
+            "break_branches": [],
+            "continue_branches": [],
             "has_dir": loop_has_dir,
             "iters": 0,
         })
+
+    def _push_if_frame():
+        cf_stack.append({
+            "kind": "if",
+            "pre_states": set(active_states),
+            "pre_vars": dict(active_vars),
+            "pre_funcs": _clone_funcs(cur_funcs),
+            "cond_states": None,
+            "cond_vars": None,
+            "cond_funcs": None,
+            "exit_states": [],
+            "exit_vars": [],
+            "exit_funcs": [],
+            "has_else": False,
+        })
+
+    def _push_case_frame():
+        cf_stack.append({
+            "kind": "case",
+            "pre_states": set(active_states),
+            "pre_vars": dict(active_vars),
+            "pre_funcs": _clone_funcs(cur_funcs),
+            "exit_states": [],
+            "exit_vars": [],
+            "exit_funcs": [],
+        })
+
+    def _handle_nested_openers(toks_tail, is_reentering_flag, seg_idx):
+        j_o = 0
+        while j_o < len(toks_tail):
+            w_o = toks_tail[j_o]
+            if w_o in ("!", "time", "-p"):
+                j_o += 1
+                continue
+            if w_o == "case":
+                _push_case_frame()
+            elif w_o == "if":
+                _push_if_frame()
+                _handle_nested_openers(toks_tail[j_o + 1 :], is_reentering_flag, seg_idx)
+            elif w_o in ("for", "select", "while", "until"):
+                if not is_reentering_flag:
+                    _enter_loop(seg_idx, w_o)
+            break
 
     def _build_tracked_extra_strs(unwrapped_toks, c_dir, oldp_dir):
         """Build extra candidate strings with tracked literal variables expanded (for repo rule matching)."""
@@ -3839,6 +4237,22 @@ def _eval_command(
             extras.append(f"{os.path.basename(expanded_toks[0])} {s_str}")
         return extras
 
+    def _record_func_defs(fnames, fbody, fsub, child_only, last_pipe):
+        if child_only:
+            return
+        for fn in fnames:
+            if last_pipe:
+                if fn in cur_funcs:
+                    defs = list(dict.fromkeys(cur_funcs[fn]["defs"] + [(fbody, fsub)]))
+                    cur_funcs[fn] = {"defs": defs, "maybe": True}
+                else:
+                    cur_funcs[fn] = {"defs": [(fbody, fsub)], "maybe": True}
+            else:
+                cur_funcs[fn] = {"defs": [(fbody, fsub)], "maybe": False}
+
+    def _all_enclosing_loops():
+        return list(outer_loops or ()) + [fr for fr in cf_stack if fr["kind"] == "loop"]
+
     item_idx = 0
     reentering_loop_idx = None
     while item_idx < len(items):
@@ -3848,29 +4262,65 @@ def _eval_command(
         is_reentering = (reentering_loop_idx == cur_idx)
         reentering_loop_idx = None
 
-        if not is_reentering:
-            if prev_op == "&&":
-                if in_conditional:
-                    active_states = set(cond_true_states)
-                    active_vars = dict(cond_true_vars)
-            elif prev_op == "||":
-                if in_conditional:
-                    active_states = set(cond_false_states)
-                    active_vars = dict(cond_false_vars)
-            elif prev_op in (";", "\n", "&"):
-                _flush_conditional()
-                list_start_states = set(active_states)
-                list_start_vars = dict(active_vars)
-                list_start_exported = set(cur_exported)
+        # Negation prefix token emitted before `{ ... }` / `( ... )` / `f() { ... }`
+        if kind == "cmd" and next_op == "negate_prefix" and content.strip() == "!":
+            pipeline_negated = not pipeline_negated
+            continue
+
+        # Trailing redirections on a preceding group/subshell/funcdef are transparent to conditional channels.
+        if prev_op == "compound_redir":
+            cr_tokens = tokenize(content)
+            cr_heredocs = [t for t in cr_tokens if t in merged_heredocs]
+            if cr_heredocs:
+                for tok in cr_heredocs:
+                    entry = merged_heredocs.get(tok)
+                    if isinstance(entry, dict) and not entry.get("quoted", True):
+                        st_hd = set(active_states) if active_states else set(all_seen_states)
+                        for subst_cmd in extract_unquoted_heredoc_substs(entry.get("body", "")):
+                            res, _ss, _sv, _sf = _eval_command(
+                                subst_cmd, {s[0] for s in st_hd}, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env, is_foreground, harness,
+                                start_states=st_hd, shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
+                            )
+                            worst = merge_decisions(worst, res)
+                            if worst and worst[0] == "deny":
+                                return _ret(worst)
+            continue
+
+        if not is_reentering and kind != "subst":
+            if prev_op not in ("|", "|&"):
+                if prev_op == "&&":
+                    if in_conditional:
+                        active_states = set(cond_true_states)
+                        active_vars = dict(cond_true_vars)
+                        cur_funcs = _clone_funcs(cond_true_funcs)
+                elif prev_op == "||":
+                    if in_conditional:
+                        active_states = set(cond_false_states)
+                        active_vars = dict(cond_false_vars)
+                        cur_funcs = _clone_funcs(cond_false_funcs)
+                elif prev_op in (";", "\n", "&"):
+                    _flush_conditional()
+                    list_start_states = set(active_states)
+                    list_start_vars = dict(active_vars)
+                    list_start_exported = set(cur_exported)
+                    list_start_funcs = _clone_funcs(cur_funcs)
+                pipe_prev_op = prev_op
+                pipe_pre_states = set(active_states)
+                pipe_pre_vars = dict(active_vars)
+                pipe_pre_funcs = _clone_funcs(cur_funcs)
+
+        if active_states:
+            all_seen_states |= active_states
 
         seg_pre_states = set(active_states)
         seg_pre_vars = dict(active_vars)
+        seg_pre_funcs = _clone_funcs(cur_funcs)
 
         if len(active_states) > MAX_DIR_STATES:
-            return (
+            return _ret((
                 "deny",
                 "Too many ambiguous directory states to verify repository guardrails; simplify directory switching.",
-            ), active_states, active_vars
+            ))
 
         # In Zsh, the final pipeline stage runs in the parent shell (whereas Bash runs it in a child subshell).
         # Left/middle pipeline stages and backgrounded commands run in a child shell in both Bash and Zsh.
@@ -3884,11 +4334,11 @@ def _eval_command(
         # compound groups/subshells, and backgrounded `&&`/`||` lists unless joined unconditionally by `wait`.
         if is_foreground and in_bg_unit and kind in ("cmd", "group", "subshell") and not bg_joined_by_wait:
             if bg_has_and_or or prev_op in ("&&", "||"):
-                return (
+                return _ret((
                     "deny",
                     "[hang-unredirected-bg] Backgrounding a compound `&&`/`||` list with `&` leaves the background subshell holding tool stdout/stderr open. "
                     "Use instead: wrap and redirect the whole list, e.g. `( cmd1 && cmd2 ) </dev/null >/tmp/cmd.log 2>&1 &`, or join unconditionally with `wait`.",
-                ), active_states, active_vars
+                ))
             eff_next_op = next_op
             redir_seg = content
             if kind in ("group", "subshell"):
@@ -3914,176 +4364,183 @@ def _eval_command(
                 else:
                     pipe_ok = all(st in ("file", "closed", "stdin") for st in fds.values())
                 if not pipe_ok:
-                    return (
+                    return _ret((
                         "deny",
                         "[hang-unredirected-bg] Backgrounding a command with `&` without redirecting all tool output descriptors away from the tool pipe can hang waiting for EOF. "
                         "Use instead: redirect stdin/stdout/stderr (e.g. </dev/null >/tmp/cmd.log 2>&1 &) or join unconditionally with `wait`.",
-                    ), active_states, active_vars
+                    ))
 
         if kind == "funcdef":
             fnames, fbody, fsub = content
-            if not strictly_child_shell:
-                for fn in fnames:
-                    cur_funcs[fn] = {"body": fbody, "subshell": fsub}
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+            _record_func_defs(fnames, fbody, fsub, strictly_child_shell, is_last_pipe_stage)
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
         if kind in ("subshell", "subst"):
             sub_wrappers = {w for w in (inherited_wrappers or set()) if w != "timeout_kill"}
             if "timeout_kill_group" in sub_wrappers:
                 sub_wrappers.add("timeout_kill")
+            eval_sub_states = set(active_states) if active_states else set(all_seen_states)
+            eval_sub_cwds = {s[0] for s in eval_sub_states}
             # Subshell / command substitution inherits a copy of dir states and vars, never leaking changes out.
             if kind == "subst" and stdin_heredocs and re.search(r"\bcat\b", content):
                 for tok in stdin_heredocs:
                     entry = merged_heredocs.get(tok)
                     body = entry["body"] if isinstance(entry, dict) else (entry or "")
                     if body.strip():
-                        res, _ss, _sv = _eval_command(
-                            body, _active_cwds_set(), policy_cache, depth + 1, sub_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness,
-                            start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+                        res, _ss, _sv, _sf = _eval_command(
+                            body, eval_sub_cwds, policy_cache, depth + 1, sub_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness,
+                            start_states=set(eval_sub_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
                         )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
-                            return worst, active_states, active_vars
-            res, _sub_states, _sub_vars = _eval_command(
-                content, _active_cwds_set(), policy_cache, depth + 1, sub_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
-                start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+                            return _ret(worst)
+            res, _sub_states, _sub_vars, _sub_funcs = _eval_command(
+                content, eval_sub_cwds, policy_cache, depth + 1, sub_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
+                start_states=set(eval_sub_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
             )
             worst = merge_decisions(worst, res)
             if worst and worst[0] == "deny":
-                return worst, active_states, active_vars
+                return _ret(worst)
             if kind == "subshell":
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
         if kind == "group":
             # Brace group runs in parent shell unless piped/backgrounded (and in Zsh also when last pipe stage).
-            res, group_states, group_vars = _eval_command(
+            pass_loops = _all_enclosing_loops() if (not strictly_child_shell and not is_last_pipe_stage) else None
+            res, group_states, group_vars, group_funcs = _eval_command(
                 content, _active_cwds_set(), policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
-                start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+                start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
+                outer_loops=pass_loops,
             )
             worst = merge_decisions(worst, res)
             if is_last_pipe_stage:
-                active_states = active_states | group_states
-                active_vars = _merge_vars(active_vars, group_vars)
+                active_states, active_vars, cur_funcs = _merge_branches([
+                    (active_states, active_vars, cur_funcs),
+                    (group_states, group_vars, group_funcs),
+                ])
             elif not strictly_child_shell:
                 active_states = group_states
                 active_vars = group_vars
+                cur_funcs = group_funcs
             if worst and worst[0] == "deny":
-                return worst, active_states, active_vars
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="both")
+                return _ret(worst)
+            # If a non-child brace group unconditionally exited (empty group_states), it cannot fall through.
+            grp_fail_mode = "post" if (not strictly_child_shell and not is_last_pipe_stage and not active_states) else "both"
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=grp_fail_mode)
             continue
 
         rich_tokens = tokenize_rich(content)
         tokens = [_rich_text(rt) for rt in rich_tokens]
         if not tokens:
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
+        if _leading_negation_parity(tokens):
+            pipeline_negated = not pipeline_negated
+
         # Track shell control-flow structures (`if`/`elif`/`else`/`fi`, `case`/`esac`, loops) for sound
-        # directory and variable merging across branches and iterations.
+        # directory, variable, and function merging across branches and iterations.
         raw_head = tokens[0]
         if raw_head == "if":
-            cf_stack.append({
-                "kind": "if",
-                "pre_states": set(active_states),
-                "pre_vars": dict(active_vars),
-                "cond_states": None,
-                "cond_vars": None,
-                "exit_states": [],
-                "exit_vars": [],
-                "has_else": False,
-            })
+            _push_if_frame()
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "then" and cf_stack and cf_stack[-1]["kind"] == "if":
             if cf_stack[-1]["cond_states"] is None:
                 cf_stack[-1]["cond_states"] = set(active_states)
                 cf_stack[-1]["cond_vars"] = dict(active_vars)
-            if not is_reentering and len(tokens) >= 2 and tokens[1] in ("for", "select", "while", "until"):
-                _enter_loop(cur_idx, tokens[1])
+                cf_stack[-1]["cond_funcs"] = _clone_funcs(cur_funcs)
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "elif" and cf_stack and cf_stack[-1]["kind"] == "if":
             _flush_conditional()
             frame = cf_stack[-1]
             frame["exit_states"].append(set(active_states))
             frame["exit_vars"].append(dict(active_vars))
+            frame["exit_funcs"].append(_clone_funcs(cur_funcs))
             active_states = set(frame["cond_states"] if frame["cond_states"] is not None else frame["pre_states"])
             active_vars = dict(frame["cond_vars"] if frame["cond_vars"] is not None else frame["pre_vars"])
+            cur_funcs = _clone_funcs(frame["cond_funcs"] if frame["cond_funcs"] is not None else frame["pre_funcs"])
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "else" and cf_stack and cf_stack[-1]["kind"] == "if":
             _flush_conditional()
             frame = cf_stack[-1]
             frame["exit_states"].append(set(active_states))
             frame["exit_vars"].append(dict(active_vars))
+            frame["exit_funcs"].append(_clone_funcs(cur_funcs))
             frame["has_else"] = True
             active_states = set(frame["cond_states"] if frame["cond_states"] is not None else frame["pre_states"])
             active_vars = dict(frame["cond_vars"] if frame["cond_vars"] is not None else frame["pre_vars"])
-            if not is_reentering and len(tokens) >= 2 and tokens[1] in ("for", "select", "while", "until"):
-                _enter_loop(cur_idx, tokens[1])
+            cur_funcs = _clone_funcs(frame["cond_funcs"] if frame["cond_funcs"] is not None else frame["pre_funcs"])
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "fi":
             _flush_conditional()
             if cf_stack and cf_stack[-1]["kind"] == "if":
                 frame = cf_stack.pop()
-                exit_states_list = frame["exit_states"] + [set(active_states)]
-                exit_vars_list = frame["exit_vars"] + [dict(active_vars)]
+                branches = list(zip(frame["exit_states"], frame["exit_vars"], frame["exit_funcs"]))
+                branches.append((set(active_states), dict(active_vars), _clone_funcs(cur_funcs)))
                 if not frame["has_else"]:
-                    exit_states_list.append(set(frame["cond_states"] if frame["cond_states"] is not None else frame["pre_states"]))
-                    exit_vars_list.append(dict(frame["cond_vars"] if frame["cond_vars"] is not None else frame["pre_vars"]))
-                merged_st = set()
-                for st_set in exit_states_list:
-                    merged_st |= st_set
-                active_states = merged_st
-                active_vars = _merge_vars_list(exit_vars_list)
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                    branches.append((
+                        set(frame["cond_states"] if frame["cond_states"] is not None else frame["pre_states"]),
+                        dict(frame["cond_vars"] if frame["cond_vars"] is not None else frame["pre_vars"]),
+                        _clone_funcs(frame["cond_funcs"] if frame["cond_funcs"] is not None else frame["pre_funcs"]),
+                    ))
+                active_states, active_vars, cur_funcs = _merge_branches(branches)
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
         elif raw_head == "case":
-            cf_stack.append({
-                "kind": "case",
-                "pre_states": set(active_states),
-                "pre_vars": dict(active_vars),
-                "exit_states": [],
-                "exit_vars": [],
-            })
+            _push_case_frame()
         elif raw_head == "esac":
             _flush_conditional()
             if cf_stack and cf_stack[-1]["kind"] == "case":
                 frame = cf_stack.pop()
-                exit_states_list = [frame["pre_states"]] + frame["exit_states"] + [set(active_states)]
-                exit_vars_list = [frame["pre_vars"]] + frame["exit_vars"] + [dict(active_vars)]
-                merged_st = set()
-                for st_set in exit_states_list:
-                    merged_st |= st_set
-                active_states = merged_st
-                active_vars = _merge_vars_list(exit_vars_list)
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                branches = [(frame["pre_states"], frame["pre_vars"], frame["pre_funcs"])]
+                branches.extend(zip(frame["exit_states"], frame["exit_vars"], frame["exit_funcs"]))
+                branches.append((set(active_states), dict(active_vars), _clone_funcs(cur_funcs)))
+                active_states, active_vars, cur_funcs = _merge_branches(branches)
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
         elif raw_head in ("for", "select", "while", "until"):
             if not is_reentering:
                 _enter_loop(cur_idx, raw_head)
+            if raw_head in ("while", "until"):
+                _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "do":
-            if not is_reentering and len(tokens) >= 2 and tokens[1] in ("for", "select", "while", "until"):
-                _enter_loop(cur_idx, tokens[1])
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif raw_head == "done":
             _flush_conditional()
             if cf_stack and cf_stack[-1]["kind"] == "loop":
                 frame = cf_stack[-1]
-                if frame["has_dir"]:
-                    norm_post = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
-                    next_entry_states = frame["entry_states"] | norm_post
-                    next_entry_vars = _merge_vars(frame["entry_vars"], active_vars)
-                    if next_entry_states != frame["entry_states"] or next_entry_vars != frame["entry_vars"]:
+                iter_branches = [(set(active_states), dict(active_vars), _clone_funcs(cur_funcs))] + list(frame["continue_branches"])
+                iter_st, iter_vr, iter_fn = _merge_branches(iter_branches)
+                if frame["has_dir"] or frame["continue_branches"]:
+                    norm_post = _invalidate_oldpwd_and_stack(iter_st, clear_oldpwd=True, clear_stack=True)
+                    next_entry_states, next_entry_vars, next_entry_funcs = _merge_branches([
+                        (frame["entry_states"], frame["entry_vars"], frame["entry_funcs"]),
+                        (norm_post, iter_vr, iter_fn),
+                    ])
+                    if (
+                        next_entry_states != frame["entry_states"]
+                        or next_entry_vars != frame["entry_vars"]
+                        or next_entry_funcs != frame["entry_funcs"]
+                    ):
                         if (
                             len(next_entry_states) > MAX_DIR_STATES
                             or frame["iters"] >= MAX_LOOP_ITERS
                             or total_loop_reentries >= MAX_TOTAL_LOOP_REENTRIES
                         ):
-                            return (
+                            return _ret((
                                 "deny",
                                 "Too many or unbounded directory transitions inside loop; simplify directory switching or use a subshell so repository guardrails can be verified.",
-                            ), active_states, active_vars
+                            ))
                         frame["entry_states"] = next_entry_states
                         frame["entry_vars"] = next_entry_vars
+                        frame["entry_funcs"] = next_entry_funcs
                         frame["iters"] += 1
                         total_loop_reentries += 1
                         active_states = set(next_entry_states)
                         active_vars = dict(next_entry_vars)
+                        cur_funcs = _clone_funcs(next_entry_funcs)
                         if frame["is_cond_loop"]:
                             reentering_loop_idx = frame["start_idx"]
                             item_idx = frame["start_idx"]
@@ -4091,10 +4548,15 @@ def _eval_command(
                             item_idx = frame["start_idx"] + 1
                         continue
                 cf_stack.pop()
-                active_states = active_states | frame["entry_states"]
-                active_vars = _merge_vars(active_vars, frame["entry_vars"])
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                exit_branches = [
+                    (set(active_states), dict(active_vars), _clone_funcs(cur_funcs)),
+                    (frame["entry_states"], frame["entry_vars"], frame["entry_funcs"]),
+                ] + list(frame["break_branches"])
+                active_states, active_vars, cur_funcs = _merge_branches(exit_branches)
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
+        elif raw_head in ("!", "time"):
+            _handle_nested_openers(tokens[1:], is_reentering, cur_idx)
         elif cf_stack and cf_stack[-1]["kind"] == "case":
             # Inside a case block, a new arm pattern starts fresh from pre_states/pre_vars (also retaining
             # prior arm state in exit_states/exit_vars).
@@ -4104,8 +4566,16 @@ def _eval_command(
                 frame = cf_stack[-1]
                 frame["exit_states"].append(set(active_states))
                 frame["exit_vars"].append(dict(active_vars))
-                active_states = active_states | frame["pre_states"]
-                active_vars = _merge_vars(active_vars, frame["pre_vars"])
+                frame["exit_funcs"].append(_clone_funcs(cur_funcs))
+                active_states, active_vars, cur_funcs = _merge_branches([
+                    (active_states, active_vars, cur_funcs),
+                    (frame["pre_states"], frame["pre_vars"], frame["pre_funcs"]),
+                ])
+                # Case arm alternation `a|b)` is not a shell pipeline continuation.
+                if prev_op == "|":
+                    is_last_pipe_stage = False
+                    pipe_prev_op = None
+                    pipeline_negated = False
 
         in_case_ctx = bool(cf_stack and cf_stack[-1]["kind"] == "case")
         attached_heredocs = [t for t in tokens if t in merged_heredocs]
@@ -4118,16 +4588,17 @@ def _eval_command(
             for tok in attached_heredocs:
                 entry = merged_heredocs.get(tok)
                 if isinstance(entry, dict) and not entry.get("quoted", True):
+                    st_hd = set(active_states) if active_states else set(all_seen_states)
                     for subst_cmd in extract_unquoted_heredoc_substs(entry.get("body", "")):
-                        res, _ss, _sv = _eval_command(
-                            subst_cmd, _active_cwds_set(), policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness,
-                            start_states=set(active_states), shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+                        res, _ss, _sv, _sf = _eval_command(
+                            subst_cmd, {s[0] for s in st_hd}, policy_cache, depth + 1, inherited_wrappers, merged_heredocs, None, inherited_env, seg_foreground, harness,
+                            start_states=st_hd, shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
                         )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
-                            return worst, active_states, active_vars
+                            return _ret(worst)
         if not tokens:
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
         # Invalidate any variables mutated via parameter-expansion assignments (`${NAME::=...}`, `${NAME:=...}`, `${NAME=...}`).
@@ -4161,7 +4632,7 @@ def _eval_command(
                         active_vars[pv] = None
                         if pv == "OLDPWD":
                             active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True)
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
         # Single-command function definitions without brace/subshell body (e.g. `f() cd /tmp` or `function f cd /tmp`).
@@ -4171,12 +4642,14 @@ def _eval_command(
             and post_head_txt.endswith("()")
             and IDENT_RE.match(post_head_txt[:-2])
         ):
-            if not strictly_child_shell:
-                cur_funcs[post_head_txt[:-2]] = {
-                    "body": " ".join(_rich_text(rt) for rt in post_assign_rts[1:]),
-                    "subshell": False,
-                }
-            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+            _record_func_defs(
+                (post_head_txt[:-2],),
+                " ".join(_rich_text(rt) for rt in post_assign_rts[1:]),
+                False,
+                strictly_child_shell,
+                is_last_pipe_stage,
+            )
+            _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
         if (
             not prefix_assign_rts
@@ -4185,16 +4658,26 @@ def _eval_command(
         ):
             fn_cand = _rich_text(post_assign_rts[1]).rstrip("()")
             if IDENT_RE.match(fn_cand):
-                if not strictly_child_shell:
-                    cur_funcs[fn_cand] = {
-                        "body": " ".join(_rich_text(rt) for rt in post_assign_rts[2:]),
-                        "subshell": False,
-                    }
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                _record_func_defs(
+                    (fn_cand,),
+                    " ".join(_rich_text(rt) for rt in post_assign_rts[2:]),
+                    False,
+                    strictly_child_shell,
+                    is_last_pipe_stage,
+                )
+                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
                 continue
 
         used_command_bypass = post_head_txt in ("command", "builtin")
         cmd_rts, is_cmd_lookup = _strip_builtin_prefixes_rich(post_assign_rts)
+        did_func_call = False
+        func_maybe = False
+        func_has_in_shell = False
+        func_post_states = set()
+        func_written_vars = set()
+        func_post_funcs_list = []
+        exec_replaces_shell = False
+
         if not is_cmd_lookup and cmd_rts:
             # Expand tracked literal command-head variables before builtin/function dispatch when unambiguous.
             if _rich_has_expandable_dollar_or_bt(cmd_rts[0]):
@@ -4209,283 +4692,407 @@ def _eval_command(
                     eh_only = next(iter(head_cands))
                     cmd_rts = [[(t_e, "s")] for t_e in eh_only] + cmd_rts[1:]
 
-            first_base = os.path.basename(_rich_text(cmd_rts[0]))
+            first_raw = _rich_text(cmd_rts[0])
+            first_base = os.path.basename(first_raw)
+            is_bare_name = "/" not in first_raw
 
-            # Recorded shell function invocation (unless bypassed with `command` or `builtin`).
-            if not used_command_bypass and first_base in cur_funcs:
-                finfo = cur_funcs[first_base]
-                if finfo["body"].strip():
-                    f_res, f_states, _f_vars = _eval_command(
-                        finfo["body"], _active_cwds_set(), policy_cache, depth + 1, inherited_wrappers,
-                        merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
-                        start_states=set(active_states), shell_vars=dict(active_vars),
-                        exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+            # Recorded shell function invocation: strictly bare names only (never `/usr/bin/mix` or `./f`).
+            # Do NOT `continue`: literal call tokens are ALWAYS also evaluated below so a function
+            # definition (or conditional/unset definition) can never mask a guarded command.
+            if not used_command_bypass and is_bare_name and first_raw in cur_funcs:
+                did_func_call = True
+                finfo = cur_funcs[first_raw]
+                func_maybe = bool(finfo["maybe"])
+                f_call_vars = dict(active_vars)
+                f_call_states = set(active_states)
+                f_call_exported = set(cur_exported)
+                f_call_env = {k: set(v) for k, v in (inherited_env or {}).items()}
+                for k_v, v_v in active_vars.items():
+                    if v_v is None:
+                        f_call_env.pop(k_v, None)
+                    elif k_v in cur_exported:
+                        f_call_env[k_v] = {v_v}
+                if prefix_assign_rts:
+                    f_call_states = _apply_var_assignments(
+                        prefix_assign_rts,
+                        f_call_states,
+                        f_call_vars,
+                        exported_vars=f_call_exported,
+                        mark_export=True,
                     )
-                    worst = merge_decisions(worst, f_res)
-                    if worst and worst[0] == "deny":
-                        return worst, active_states, active_vars
-                else:
-                    f_states = set(active_states)
-                if not finfo["subshell"] and not strictly_child_shell:
-                    if f_states:
-                        if is_last_pipe_stage:
-                            active_states = active_states | f_states
-                        else:
-                            active_states = f_states
-                    _invalidate_all_vars(active_vars)
-                    active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="both")
-                continue
+                    for p_rt in prefix_assign_rts:
+                        p_txt = _rich_text(p_rt)
+                        m_pa = ASSIGN_OP_RE.match(p_txt)
+                        if m_pa:
+                            func_written_vars.add(m_pa.group(1))
+                        _record_env_assign(
+                            f_call_env,
+                            p_txt,
+                            f_call_env,
+                            rich_token=p_rt,
+                            cwd=(next(iter(active_states))[0] if active_states else None),
+                            oldpwd=(next(iter(active_states))[1] if active_states else None),
+                            shell_vars=active_vars,
+                        )
 
-            # Compute temporary command-scoped state/vars if prefix assignments precede a builtin.
-            if prefix_assign_rts and first_base in ("cd", "pushd", "popd", "dirs"):
-                cmd_vars = dict(active_vars)
-                cmd_states = _apply_var_assignments(prefix_assign_rts, set(active_states), cmd_vars)
-            else:
-                cmd_vars = active_vars
-                cmd_states = active_states
-
-            if first_base == "cd":
-                cd_args_rts = cmd_rts[1:]
-                pos_rts = []
-                after_ddash = False
-                for a_rt in cd_args_rts:
+                # Extract concrete call arguments (skipping unquoted redirections) for positional substitution.
+                call_args = []
+                arg_i = 1
+                while arg_i < len(cmd_rts):
+                    rstep = _rich_redirection_step(cmd_rts, arg_i)
+                    if rstep:
+                        arg_i += rstep
+                        continue
+                    a_rt = cmd_rts[arg_i]
                     a_txt = _rich_text(a_rt)
-                    if not after_ddash:
-                        if a_txt == "--":
-                            after_ddash = True
-                            continue
-                        if a_txt in ("-L", "-P"):
-                            continue
-                        if a_txt == "-":
-                            pos_rts.append(a_rt)
-                            continue
-                        if (a_txt.startswith("-") or a_txt.startswith("+")) and len(a_txt) > 1:
-                            return (
-                                "deny",
-                                f"Cannot determine target directory for `cd {a_txt}`; unsupported option or stack index. Use an explicit `cd <path>` so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                    pos_rts.append(a_rt)
-                if len(pos_rts) > 1:
-                    return (
-                        "deny",
-                        "Cannot determine target directory for multi-argument `cd`; use an explicit `cd <path>` so repository guardrails can be verified.",
-                    ), active_states, active_vars
-                next_states = set()
-                if len(pos_rts) == 0:
-                    for c, oldp, _stk in cmd_states:
-                        home = _lookup_shell_var("HOME", c, oldp, cmd_vars)
-                        if not home or not os.path.isabs(home):
-                            return (
-                                "deny",
-                                "Cannot determine target directory for `cd` (HOME is unknown). Use an explicit path so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        next_states.add((os.path.abspath(home), c, None))
-                else:
-                    target_rt = pos_rts[0]
-                    target_txt = _rich_text(target_rt)
-                    for c, oldp, _stk in cmd_states:
-                        expanded = expand_rich_token(target_rt, c, oldpwd=oldp, shell_vars=cmd_vars, for_dir=True)
-                        if not expanded:
-                            return (
-                                "deny",
-                                f"Cannot determine target directory for `cd {target_txt}`. Use an explicit path so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        # Interpret `-` as OLDPWD after variable expansion (`X=-; cd "$X"`) AND after `--` (`cd -- -`).
-                        if expanded == "-":
-                            prev_dir = cmd_vars["OLDPWD"] if "OLDPWD" in cmd_vars else oldp
-                            if not prev_dir or not os.path.isabs(prev_dir):
-                                return (
-                                    "deny",
-                                    "Cannot determine target directory for `cd -`; previous directory is unknown. Use an explicit path so repository guardrails can be verified.",
-                                ), active_states, active_vars
-                            next_states.add((os.path.abspath(prev_dir), c, None))
-                            continue
-                        if not after_ddash and (expanded.startswith("-") or expanded.startswith("+")) and len(expanded) > 1:
-                            return (
-                                "deny",
-                                f"Cannot determine target directory for `cd {target_txt}`; expanded value `{expanded}` is an option or stack index. Use an explicit `cd <path>` so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        if not os.path.isabs(expanded):
-                            cdpath = _lookup_shell_var("CDPATH", c, oldp, cmd_vars)
-                            if (cdpath is not None and cdpath != "") or (
-                                cmd_vars is not None and "CDPATH" in cmd_vars and cmd_vars["CDPATH"] is None
-                            ):
-                                return (
-                                    "deny",
-                                    f"Cannot determine target directory for `cd {target_txt}` (CDPATH is set). Use an explicit path so repository guardrails can be verified.",
-                                ), active_states, active_vars
-                        resolved = os.path.abspath(os.path.join(c, expanded))
-                        # Mark stack=None because Zsh AUTO_PUSHD pushes old cwd while Bash leaves stack untouched.
-                        next_states.add((resolved, c, None))
-                if len(next_states) > MAX_DIR_STATES:
-                    return (
-                        "deny",
-                        "Too many ambiguous directory states after `cd`; use an explicit path so repository guardrails can be verified.",
-                    ), active_states, active_vars
-                if is_last_pipe_stage:
-                    active_states = active_states | next_states
-                    active_vars["OLDPWD"] = None
-                    active_vars["PWD"] = None
-                elif not strictly_child_shell:
-                    active_states = next_states
-                    active_vars.pop("OLDPWD", None)
-                    active_vars.pop("PWD", None)
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="pre")
+                    if _rich_has_expandable_dollar_or_bt(a_rt) and f_call_states:
+                        exp_vals = set()
+                        for c_a, oldp_a, _stk_a in f_call_states:
+                            ev = expand_rich_token(a_rt, c_a, oldpwd=oldp_a, shell_vars=f_call_vars, for_dir=False)
+                            if ev is None:
+                                exp_vals = set()
+                                break
+                            exp_vals.add(ev)
+                        call_args.append(next(iter(exp_vals)) if len(exp_vals) == 1 else a_txt)
+                    else:
+                        call_args.append(a_txt)
+                    arg_i += 1
+
+                if func_maybe or is_last_pipe_stage:
+                    func_post_states |= active_states
+                    func_post_funcs_list.append(cur_funcs)
+
+                for fbody, fsub in finfo["defs"]:
+                    eval_body = fbody
+                    if eval_body.strip() and call_args and POS_ARG_REF_RE.search(eval_body):
+                        eval_body = _substitute_func_pos_args(eval_body, call_args)
+                    if eval_body.strip():
+                        f_res, f_st, f_vr, f_fn = _eval_command(
+                            eval_body, {s[0] for s in f_call_states}, policy_cache, depth + 1, inherited_wrappers,
+                            merged_heredocs, stdin_heredocs, f_call_env, seg_foreground, harness,
+                            start_states=set(f_call_states), shell_vars=dict(f_call_vars),
+                            exported_vars=set(f_call_exported), defined_funcs=_clone_funcs(cur_funcs),
+                        )
+                        worst = merge_decisions(worst, f_res)
+                        if worst and worst[0] == "deny":
+                            return _ret(worst)
+                    else:
+                        f_st = set(f_call_states)
+                        f_vr = {}
+                        f_fn = _clone_funcs(cur_funcs)
+                    if not fsub and not strictly_child_shell:
+                        func_has_in_shell = True
+                        func_post_states |= f_st
+                        func_written_vars.update(f_vr.keys())
+                        func_post_funcs_list.append(f_fn)
+
+            # Control-transfer builtins in the current shell: `exit`, `return`, `break`, `continue`, `exec <cmd>`.
+            if not did_func_call and is_bare_name and first_raw in ("exit", "return"):
+                if not strictly_child_shell and not is_last_pipe_stage:
+                    active_states = set()
+                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
                 continue
 
-            if first_base == "pushd":
-                p_args_rts = cmd_rts[1:]
-                pos_rts = []
-                after_ddash = False
-                for a_rt in p_args_rts:
-                    a_txt = _rich_text(a_rt)
-                    if not after_ddash:
-                        if a_txt == "--":
-                            after_ddash = True
-                            continue
-                        if a_txt.startswith("-") or a_txt.startswith("+"):
-                            return (
-                                "deny",
-                                f"Cannot determine target directory for `pushd {a_txt}`; unsupported option or stack index. Use an explicit `pushd <path>` so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                    pos_rts.append(a_rt)
-                if len(pos_rts) > 1:
-                    return (
-                        "deny",
-                        "Cannot determine target directory for multi-argument `pushd`; use an explicit `pushd <path>` so repository guardrails can be verified.",
-                    ), active_states, active_vars
-                next_states = set()
-                if len(pos_rts) == 0:
-                    # Bare `pushd`: requires >=2 known stack entries (cwd + >=1 saved).
-                    # Under Zsh PUSHD_TO_HOME it moves to $HOME; under Bash it swaps top 2 entries.
-                    for c, oldp, stk in cmd_states:
-                        if stk is None or len(stk) < 1:
-                            return (
-                                "deny",
-                                "Cannot determine target directory for bare `pushd` without at least 2 known directory stack entries. Use an explicit path so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        home = _lookup_shell_var("HOME", c, oldp, cmd_vars)
-                        if not home or not os.path.isabs(home):
-                            return (
-                                "deny",
-                                "Cannot determine target directory for bare `pushd` (HOME is unknown). Use an explicit path so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        # Union both Bash (swap to stk[0]) and Zsh PUSHD_TO_HOME ($HOME), poisoning stack
-                        # so any subsequent popd/bare pushd fails closed.
-                        next_states.add((stk[0], c, None))
-                        next_states.add((os.path.abspath(home), c, None))
-                else:
-                    target_rt = pos_rts[0]
-                    target_txt = _rich_text(target_rt)
-                    for c, oldp, stk in cmd_states:
-                        expanded = expand_rich_token(target_rt, c, oldpwd=oldp, shell_vars=cmd_vars, for_dir=True)
-                        if not expanded or expanded == "-" or (
-                            not after_ddash and (expanded.startswith("-") or expanded.startswith("+"))
-                        ):
-                            return (
-                                "deny",
-                                f"Cannot determine target directory for `pushd {target_txt}`. Use an explicit path so repository guardrails can be verified.",
-                            ), active_states, active_vars
-                        if not os.path.isabs(expanded):
-                            cdpath = _lookup_shell_var("CDPATH", c, oldp, cmd_vars)
-                            if (cdpath is not None and cdpath != "") or (
-                                cmd_vars is not None and "CDPATH" in cmd_vars and cmd_vars["CDPATH"] is None
-                            ):
-                                return (
-                                    "deny",
-                                    f"Cannot determine target directory for `pushd {target_txt}` (CDPATH is set). Use an explicit path so repository guardrails can be verified.",
-                                ), active_states, active_vars
-                        resolved = os.path.abspath(os.path.join(c, expanded))
-                        if stk is None or resolved == c or resolved in stk or c in stk:
-                            # Duplicate entries diverge between Bash and Zsh PUSHD_IGNORE_DUPS: fail closed on later popd.
-                            new_stk = None
-                        else:
-                            new_stk = (c,) + stk
-                        next_states.add((resolved, c, new_stk))
-                if len(next_states) > MAX_DIR_STATES:
-                    return (
-                        "deny",
-                        "Too many ambiguous directory states after `pushd`; use an explicit path so repository guardrails can be verified.",
-                    ), active_states, active_vars
-                if is_last_pipe_stage:
-                    active_states = active_states | next_states
-                    active_vars["OLDPWD"] = None
-                    active_vars["PWD"] = None
-                elif not strictly_child_shell:
-                    active_states = next_states
-                    active_vars.pop("OLDPWD", None)
-                    active_vars.pop("PWD", None)
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="pre")
+            if not did_func_call and is_bare_name and first_raw in ("break", "continue"):
+                enclosing_loops = _all_enclosing_loops()
+                if enclosing_loops and not strictly_child_shell:
+                    b_args = [_rich_text(rt) for rt in cmd_rts[1:]]
+                    if not b_args:
+                        targets = [enclosing_loops[-1]]
+                    elif len(b_args) == 1 and b_args[0].isdigit() and int(b_args[0]) >= 1:
+                        lvl = int(b_args[0])
+                        targets = [enclosing_loops[max(0, len(enclosing_loops) - lvl)]]
+                    else:
+                        targets = enclosing_loops
+                    branch_snap = (set(active_states), dict(active_vars), _clone_funcs(cur_funcs))
+                    key_b = "break_branches" if first_raw == "break" else "continue_branches"
+                    for t_fr in targets:
+                        t_fr[key_b].append(branch_snap)
+                    if not is_last_pipe_stage:
+                        active_states = set()
+                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
                 continue
 
-            if first_base == "popd":
-                pop_args = [_rich_text(rt) for rt in cmd_rts[1:]]
-                # Allow only bare `popd` or `popd --` with no flags/indices.
-                if pop_args and pop_args != ["--"]:
-                    return (
-                        "deny",
-                        f"Cannot determine target directory for `popd {' '.join(pop_args)}`; unsupported option or stack index. Use plain `popd` after `pushd <path>` or an explicit `cd <path>`.",
-                    ), active_states, active_vars
-                next_states = set()
-                for c, _oldp, stk in cmd_states:
-                    if stk is None or len(stk) == 0:
-                        return (
+            if not did_func_call and is_bare_name and first_raw == "exec":
+                if not strictly_child_shell and not is_last_pipe_stage and _exec_has_command(cmd_rts):
+                    exec_replaces_shell = True
+
+            if not did_func_call or func_maybe:
+                # Compute temporary command-scoped state/vars if prefix assignments precede a builtin.
+                if prefix_assign_rts and first_base in ("cd", "pushd", "popd", "dirs"):
+                    cmd_vars = dict(active_vars)
+                    cmd_states = _apply_var_assignments(prefix_assign_rts, set(active_states), cmd_vars)
+                else:
+                    cmd_vars = active_vars
+                    cmd_states = active_states
+
+                if first_base == "cd":
+                    cd_args_rts = cmd_rts[1:]
+                    pos_rts = []
+                    after_ddash = False
+                    for a_rt in cd_args_rts:
+                        a_txt = _rich_text(a_rt)
+                        if not after_ddash:
+                            if a_txt == "--":
+                                after_ddash = True
+                                continue
+                            if a_txt in ("-L", "-P"):
+                                continue
+                            if a_txt == "-":
+                                pos_rts.append(a_rt)
+                                continue
+                            if (a_txt.startswith("-") or a_txt.startswith("+")) and len(a_txt) > 1:
+                                return _ret((
+                                    "deny",
+                                    f"Cannot determine target directory for `cd {a_txt}`; unsupported option or stack index. Use an explicit `cd <path>` so repository guardrails can be verified.",
+                                ))
+                        pos_rts.append(a_rt)
+                    if len(pos_rts) > 1:
+                        return _ret((
                             "deny",
-                            "Cannot determine target directory for `popd`; directory stack is empty or ambiguous. Use an explicit `cd <path>` so repository guardrails can be verified.",
-                        ), active_states, active_vars
-                    next_states.add((stk[0], c, stk[1:]))
-                if is_last_pipe_stage:
-                    active_states = active_states | next_states
-                    active_vars["OLDPWD"] = None
-                    active_vars["PWD"] = None
-                elif not strictly_child_shell:
-                    active_states = next_states
-                    active_vars.pop("OLDPWD", None)
-                    active_vars.pop("PWD", None)
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="pre")
-                continue
-
-            if first_base == "dirs":
-                d_args = [_rich_text(rt) for rt in cmd_rts[1:]]
-                mutates_stack = False
-                clears_stack = False
-                after_ddash_d = False
-                for a in d_args:
-                    if not after_ddash_d and a == "--":
-                        after_ddash_d = True
-                        continue
-                    if not after_ddash_d and a.startswith("-") and not a.startswith("--") and len(a) > 1:
-                        flag_chars = set(a[1:])
-                        if "c" in flag_chars:
-                            clears_stack = True
-                        if not (flag_chars <= {"p", "v", "l", "c"}):
-                            mutates_stack = True
-                        continue
-                    if not after_ddash_d and re.match(r"^[+-]\d+$", a):
-                        continue
-                    # Positional directory argument (`dirs /foo /bar`) replaces the stack in zsh/bash.
-                    mutates_stack = True
-                if mutates_stack or clears_stack:
-                    if not strictly_child_shell:
-                        if mutates_stack or is_last_pipe_stage:
-                            active_states = _invalidate_oldpwd_and_stack(active_states, clear_stack=True)
-                        else:
-                            active_states = {(c, oldp, ()) for c, oldp, _stk in active_states}
-                _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
-                continue
-
-            if not strictly_child_shell:
-                handled_var_builtin, active_states = _record_builtin_var_mutation(
-                    cmd_rts,
-                    active_states,
-                    active_vars,
-                    cur_exported,
-                    invalidate_only=is_last_pipe_stage,
-                )
-                if handled_var_builtin:
-                    _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, fail_mode="post")
+                            "Cannot determine target directory for multi-argument `cd`; use an explicit `cd <path>` so repository guardrails can be verified.",
+                        ))
+                    next_states = set()
+                    if len(pos_rts) == 0:
+                        for c, oldp, _stk in cmd_states:
+                            home = _lookup_shell_var("HOME", c, oldp, cmd_vars)
+                            if not home or not os.path.isabs(home):
+                                return _ret((
+                                    "deny",
+                                    "Cannot determine target directory for `cd` (HOME is unknown). Use an explicit path so repository guardrails can be verified.",
+                                ))
+                            next_states.add((os.path.abspath(home), c, None))
+                    else:
+                        target_rt = pos_rts[0]
+                        target_txt = _rich_text(target_rt)
+                        for c, oldp, _stk in cmd_states:
+                            expanded = expand_rich_token(target_rt, c, oldpwd=oldp, shell_vars=cmd_vars, for_dir=True)
+                            if not expanded:
+                                return _ret((
+                                    "deny",
+                                    f"Cannot determine target directory for `cd {target_txt}`. Use an explicit path so repository guardrails can be verified.",
+                                ))
+                            # Interpret `-` as OLDPWD after variable expansion (`X=-; cd "$X"`) AND after `--` (`cd -- -`).
+                            if expanded == "-":
+                                prev_dir = cmd_vars["OLDPWD"] if "OLDPWD" in cmd_vars else oldp
+                                if not prev_dir or not os.path.isabs(prev_dir):
+                                    return _ret((
+                                        "deny",
+                                        "Cannot determine target directory for `cd -`; previous directory is unknown. Use an explicit path so repository guardrails can be verified.",
+                                    ))
+                                next_states.add((os.path.abspath(prev_dir), c, None))
+                                continue
+                            if not after_ddash and (expanded.startswith("-") or expanded.startswith("+")) and len(expanded) > 1:
+                                return _ret((
+                                    "deny",
+                                    f"Cannot determine target directory for `cd {target_txt}`; expanded value `{expanded}` is an option or stack index. Use an explicit `cd <path>` so repository guardrails can be verified.",
+                                ))
+                            if not os.path.isabs(expanded):
+                                cdpath = _lookup_shell_var("CDPATH", c, oldp, cmd_vars)
+                                if (cdpath is not None and cdpath != "") or (
+                                    cmd_vars is not None and "CDPATH" in cmd_vars and cmd_vars["CDPATH"] is None
+                                ):
+                                    return _ret((
+                                        "deny",
+                                        f"Cannot determine target directory for `cd {target_txt}` (CDPATH is set). Use an explicit path so repository guardrails can be verified.",
+                                    ))
+                            resolved = os.path.abspath(os.path.join(c, expanded))
+                            # Mark stack=None because Zsh AUTO_PUSHD pushes old cwd while Bash leaves stack untouched.
+                            next_states.add((resolved, c, None))
+                    if len(next_states) > MAX_DIR_STATES:
+                        return _ret((
+                            "deny",
+                            "Too many ambiguous directory states after `cd`; use an explicit path so repository guardrails can be verified.",
+                        ))
+                    if is_last_pipe_stage:
+                        active_states = active_states | next_states
+                        active_vars["OLDPWD"] = None
+                        active_vars["PWD"] = None
+                    elif not strictly_child_shell:
+                        active_states = next_states
+                        active_vars.pop("OLDPWD", None)
+                        active_vars.pop("PWD", None)
+                    if did_func_call and func_has_in_shell:
+                        active_states = active_states | func_post_states
+                        for k_fv in func_written_vars:
+                            active_vars[k_fv] = None
+                        _invalidate_all_vars(active_vars)
+                    _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=("both" if did_func_call else "pre"))
                     continue
+
+                if first_base == "pushd":
+                    p_args_rts = cmd_rts[1:]
+                    pos_rts = []
+                    after_ddash = False
+                    for a_rt in p_args_rts:
+                        a_txt = _rich_text(a_rt)
+                        if not after_ddash:
+                            if a_txt == "--":
+                                after_ddash = True
+                                continue
+                            if a_txt.startswith("-") or a_txt.startswith("+"):
+                                return _ret((
+                                    "deny",
+                                    f"Cannot determine target directory for `pushd {a_txt}`; unsupported option or stack index. Use an explicit `pushd <path>` so repository guardrails can be verified.",
+                                ))
+                        pos_rts.append(a_rt)
+                    if len(pos_rts) > 1:
+                        return _ret((
+                            "deny",
+                            "Cannot determine target directory for multi-argument `pushd`; use an explicit `pushd <path>` so repository guardrails can be verified.",
+                        ))
+                    next_states = set()
+                    if len(pos_rts) == 0:
+                        # Bare `pushd`: requires >=2 known stack entries (cwd + >=1 saved).
+                        # Under Zsh PUSHD_TO_HOME it moves to $HOME; under Bash it swaps top 2 entries.
+                        for c, oldp, stk in cmd_states:
+                            if stk is None or len(stk) < 1:
+                                return _ret((
+                                    "deny",
+                                    "Cannot determine target directory for bare `pushd` without at least 2 known directory stack entries. Use an explicit path so repository guardrails can be verified.",
+                                ))
+                            home = _lookup_shell_var("HOME", c, oldp, cmd_vars)
+                            if not home or not os.path.isabs(home):
+                                return _ret((
+                                    "deny",
+                                    "Cannot determine target directory for bare `pushd` (HOME is unknown). Use an explicit path so repository guardrails can be verified.",
+                                ))
+                            # Union both Bash (swap to stk[0]) and Zsh PUSHD_TO_HOME ($HOME), poisoning stack
+                            # so any subsequent popd/bare pushd fails closed.
+                            next_states.add((stk[0], c, None))
+                            next_states.add((os.path.abspath(home), c, None))
+                    else:
+                        target_rt = pos_rts[0]
+                        target_txt = _rich_text(target_rt)
+                        for c, oldp, stk in cmd_states:
+                            expanded = expand_rich_token(target_rt, c, oldpwd=oldp, shell_vars=cmd_vars, for_dir=True)
+                            if not expanded or expanded == "-" or (
+                                not after_ddash and (expanded.startswith("-") or expanded.startswith("+"))
+                            ):
+                                return _ret((
+                                    "deny",
+                                    f"Cannot determine target directory for `pushd {target_txt}`. Use an explicit path so repository guardrails can be verified.",
+                                ))
+                            if not os.path.isabs(expanded):
+                                cdpath = _lookup_shell_var("CDPATH", c, oldp, cmd_vars)
+                                if (cdpath is not None and cdpath != "") or (
+                                    cmd_vars is not None and "CDPATH" in cmd_vars and cmd_vars["CDPATH"] is None
+                                ):
+                                    return _ret((
+                                        "deny",
+                                        f"Cannot determine target directory for `pushd {target_txt}` (CDPATH is set). Use an explicit path so repository guardrails can be verified.",
+                                    ))
+                            resolved = os.path.abspath(os.path.join(c, expanded))
+                            if stk is None or resolved == c or resolved in stk or c in stk:
+                                # Duplicate entries diverge between Bash and Zsh PUSHD_IGNORE_DUPS: fail closed on later popd.
+                                new_stk = None
+                            else:
+                                new_stk = (c,) + stk
+                            next_states.add((resolved, c, new_stk))
+                    if len(next_states) > MAX_DIR_STATES:
+                        return _ret((
+                            "deny",
+                            "Too many ambiguous directory states after `pushd`; use an explicit path so repository guardrails can be verified.",
+                        ))
+                    if is_last_pipe_stage:
+                        active_states = active_states | next_states
+                        active_vars["OLDPWD"] = None
+                        active_vars["PWD"] = None
+                    elif not strictly_child_shell:
+                        active_states = next_states
+                        active_vars.pop("OLDPWD", None)
+                        active_vars.pop("PWD", None)
+                    if did_func_call and func_has_in_shell:
+                        active_states = active_states | func_post_states
+                        for k_fv in func_written_vars:
+                            active_vars[k_fv] = None
+                        _invalidate_all_vars(active_vars)
+                    _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=("both" if did_func_call else "pre"))
+                    continue
+
+                if first_base == "popd":
+                    pop_args = [_rich_text(rt) for rt in cmd_rts[1:]]
+                    # Allow only bare `popd` or `popd --` with no flags/indices.
+                    if pop_args and pop_args != ["--"]:
+                        return _ret((
+                            "deny",
+                            f"Cannot determine target directory for `popd {' '.join(pop_args)}`; unsupported option or stack index. Use plain `popd` after `pushd <path>` or an explicit `cd <path>`.",
+                        ))
+                    next_states = set()
+                    for c, _oldp, stk in cmd_states:
+                        if stk is None or len(stk) == 0:
+                            return _ret((
+                                "deny",
+                                "Cannot determine target directory for `popd`; directory stack is empty or ambiguous. Use an explicit `cd <path>` so repository guardrails can be verified.",
+                            ))
+                        next_states.add((stk[0], c, stk[1:]))
+                    if is_last_pipe_stage:
+                        active_states = active_states | next_states
+                        active_vars["OLDPWD"] = None
+                        active_vars["PWD"] = None
+                    elif not strictly_child_shell:
+                        active_states = next_states
+                        active_vars.pop("OLDPWD", None)
+                        active_vars.pop("PWD", None)
+                    if did_func_call and func_has_in_shell:
+                        active_states = active_states | func_post_states
+                        for k_fv in func_written_vars:
+                            active_vars[k_fv] = None
+                        _invalidate_all_vars(active_vars)
+                    _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=("both" if did_func_call else "pre"))
+                    continue
+
+                if first_base == "dirs":
+                    d_args = [_rich_text(rt) for rt in cmd_rts[1:]]
+                    mutates_stack = False
+                    clears_stack = False
+                    after_ddash_d = False
+                    for a in d_args:
+                        if not after_ddash_d and a == "--":
+                            after_ddash_d = True
+                            continue
+                        if not after_ddash_d and a.startswith("-") and not a.startswith("--") and len(a) > 1:
+                            flag_chars = set(a[1:])
+                            if "c" in flag_chars:
+                                clears_stack = True
+                            if not (flag_chars <= {"p", "v", "l", "c"}):
+                                mutates_stack = True
+                            continue
+                        if not after_ddash_d and re.match(r"^[+-]\d+$", a):
+                            continue
+                        # Positional directory argument (`dirs /foo /bar`) replaces the stack in zsh/bash.
+                        mutates_stack = True
+                    if mutates_stack or clears_stack:
+                        if not strictly_child_shell:
+                            if mutates_stack or is_last_pipe_stage:
+                                active_states = _invalidate_oldpwd_and_stack(active_states, clear_stack=True)
+                            else:
+                                active_states = {(c, oldp, ()) for c, oldp, _stk in active_states}
+                    if did_func_call and func_has_in_shell:
+                        active_states = active_states | func_post_states
+                        for k_fv in func_written_vars:
+                            active_vars[k_fv] = None
+                        _invalidate_all_vars(active_vars)
+                    _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=("both" if did_func_call else "post"))
+                    continue
+
+                if not strictly_child_shell:
+                    handled_var_builtin, active_states = _record_builtin_var_mutation(
+                        cmd_rts,
+                        active_states,
+                        active_vars,
+                        cur_exported,
+                        invalidate_only=is_last_pipe_stage,
+                        defined_funcs=cur_funcs,
+                    )
+                    if handled_var_builtin:
+                        if did_func_call and func_has_in_shell:
+                            active_states = active_states | func_post_states
+                            for k_fv in func_written_vars:
+                                active_vars[k_fv] = None
+                            _invalidate_all_vars(active_vars)
+                        _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode=("both" if did_func_call else "post"))
+                        continue
 
         # Build exported env view for unwrap_tokens / child subpayloads.
         seg_inherited_env = {k: set(v) for k, v in (inherited_env or {}).items()}
@@ -4497,21 +5104,22 @@ def _eval_command(
 
         eval_out_states = set()
         eval_out_vars_list = []
+        eval_out_funcs_list = []
         did_eval_in_shell = False
         did_opaque_source = False
 
         # Sort states deterministically (None sorts before str/tuple via helper key).
         for c, oldp, stk in sorted(active_states, key=lambda s: (s[0], s[1] or "", s[2] or ())):
-            unwrapped, wrappers, env_assigns, seg_cwd, unwrap_err = unwrap_tokens(
-                tokens, c, inherited_wrappers, seg_inherited_env, oldpwd=oldp, shell_vars=active_vars, rich_tokens=rich_tokens
+            unwrapped, wrappers, env_assigns, seg_cwd, unwrap_err, unwrapped_rts = unwrap_tokens(
+                tokens, c, inherited_wrappers, seg_inherited_env, oldpwd=oldp, shell_vars=active_vars, rich_tokens=rich_tokens, return_rts=True
             )
             if unwrap_err:
-                return ("deny", unwrap_err), active_states, active_vars
+                return _ret(("deny", unwrap_err))
             if not unwrapped:
                 continue
 
             subpayloads = extract_subpayloads(
-                unwrapped, seg_cwd, prev_op, wrappers, attached_heredocs, merged_heredocs, stdin_heredocs
+                unwrapped, seg_cwd, prev_op, wrappers, attached_heredocs, merged_heredocs, stdin_heredocs, rich_tokens=unwrapped_rts
             )
             unwrapped_base = os.path.basename(unwrapped[0])
             if unwrapped_base in ("source", ".") and not subpayloads:
@@ -4544,66 +5152,95 @@ def _eval_command(
                         p_stdin = None
                         p_fg = seg_foreground
                     if p_err:
-                        return ("deny", p_err), active_states, active_vars
+                        return _ret(("deny", p_err))
                     if p_cmd:
                         if is_eval_or_source:
-                            res, p_states, p_vars = _eval_command(
+                            pass_loops_eval = _all_enclosing_loops() if (not strictly_child_shell and not is_last_pipe_stage) else None
+                            res, p_states, p_vars, p_funcs = _eval_command(
                                 p_cmd, p_cwd, policy_cache, depth + 1, p_wrappers, merged_heredocs, p_stdin, env_assigns, p_fg, harness,
-                                start_states={(p_cwd, oldp, stk)}, shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=dict(cur_funcs),
+                                start_states={(p_cwd, oldp, stk)}, shell_vars=dict(active_vars), exported_vars=set(cur_exported), defined_funcs=_clone_funcs(cur_funcs),
+                                outer_loops=pass_loops_eval,
                             )
                             if eval_is_dynamic:
                                 _invalidate_all_vars(p_vars)
                                 p_states = _invalidate_oldpwd_and_stack(p_states, clear_oldpwd=True, clear_stack=True)
                             eval_out_states |= p_states
                             eval_out_vars_list.append(p_vars)
+                            eval_out_funcs_list.append(p_funcs)
                             did_eval_in_shell = True
                         else:
-                            res, _p_states, _p_vars = _eval_command(
+                            res, _p_states, _p_vars, _p_funcs = _eval_command(
                                 p_cmd, p_cwd, policy_cache, depth + 1, p_wrappers, merged_heredocs, p_stdin, env_assigns, p_fg, harness,
                                 start_states={(p_cwd, None, ())}, shell_vars=child_shell_vars, exported_vars=set(child_shell_vars.keys()),
                             )
                         worst = merge_decisions(worst, res)
                         if worst and worst[0] == "deny":
-                            return worst, active_states, active_vars
+                            return _ret(worst)
                 continue
 
             if seg_foreground:
                 hang_res = evaluate_hang_guardrails(unwrapped, wrappers, content, prev_op, next_op, harness, env_assigns)
                 worst = merge_decisions(worst, hang_res)
                 if worst and worst[0] == "deny":
-                    return worst, active_states, active_vars
+                    return _ret(worst)
 
             repo_root = find_git_root(seg_cwd)
             policy = load_policy(repo_root, policy_cache)
             extra_strs = _build_tracked_extra_strs(unwrapped, seg_cwd, oldp) if policy else None
             worst = merge_decisions(
-                worst, evaluate_policy(unwrapped, wrappers, content, policy, env_assigns, extra_cmd_strs=extra_strs)
+                worst, evaluate_policy(unwrapped, wrappers, content, policy, env_assigns, extra_cmd_strs=extra_strs, rich_tokens=unwrapped_rts)
             )
             if worst and worst[0] == "deny":
-                return worst, active_states, active_vars
+                return _ret(worst)
+
+        if did_func_call and func_has_in_shell:
+            if is_last_pipe_stage or func_maybe:
+                active_states = active_states | func_post_states
+            else:
+                active_states = func_post_states
+            for k_fv in func_written_vars:
+                active_vars[k_fv] = None
+            _invalidate_all_vars(active_vars)
+            active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
+            if func_post_funcs_list:
+                cur_funcs = _merge_funcs_list(func_post_funcs_list)
 
         if did_eval_in_shell and not strictly_child_shell and eval_out_states:
             merged_eval_vars = _merge_vars_list(eval_out_vars_list)
-            if is_last_pipe_stage:
+            merged_eval_funcs = _merge_funcs_list(eval_out_funcs_list)
+            if is_last_pipe_stage or did_func_call:
                 active_states = active_states | eval_out_states
                 active_vars = _merge_vars(active_vars, merged_eval_vars)
+                cur_funcs = _merge_funcs(cur_funcs, merged_eval_funcs)
             else:
                 active_states = eval_out_states
                 active_vars = merged_eval_vars
+                cur_funcs = merged_eval_funcs
         elif did_opaque_source and not strictly_child_shell:
             _invalidate_all_vars(active_vars)
             active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
+
+        if exec_replaces_shell:
+            active_states = set()
+            seg_fail_mode = "post"
+        elif did_func_call and func_has_in_shell and not func_maybe and not is_last_pipe_stage and not active_states:
+            seg_fail_mode = "post"
+        elif did_eval_in_shell or did_opaque_source or did_func_call:
+            seg_fail_mode = "both"
+        else:
+            seg_fail_mode = "post"
 
         _finish_segment(
             prev_op,
             next_op,
             seg_pre_states,
             seg_pre_vars,
-            fail_mode=("both" if (did_eval_in_shell or did_opaque_source) else "post"),
+            seg_pre_funcs,
+            fail_mode=seg_fail_mode,
         )
 
     _flush_conditional()
-    return worst, active_states, active_vars
+    return _ret(worst)
 
 
 def eval_command(
@@ -4619,7 +5256,7 @@ def eval_command(
     harness="claude",
 ):
     """Evaluate `cmd` and return `(worst_decision_or_None, final_active_cwds)`."""
-    worst, final_states, _final_vars = _eval_command(
+    worst, final_states, _final_vars, _final_funcs = _eval_command(
         cmd,
         start_cwds,
         policy_cache,

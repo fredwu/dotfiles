@@ -64,6 +64,13 @@ cat >"$REPO_A/.claude/guardrails.json" <<'JSON'
       "decision": "deny",
       "cmd_regex": "^(\\./)?scripts/azure-staging\\s+reset-demo\\b",
       "reason": "Never reset the staging demo environment without approval."
+    },
+    {
+      "id": "ask-azure-staging",
+      "decision": "ask",
+      "cmd_regex": "(^|\\s)(\\./)?scripts/azure-staging\\b",
+      "allow_if_regex": ["^(\\./)?scripts/azure-staging\\s+(deploy|status)\\b"],
+      "reason": "Staging script mutations require approval."
     }
   ]
 }
@@ -341,6 +348,71 @@ check("deny bash -o pipefail before anchored staging script rule", "deny", mk("b
 check("deny tracked literal executable var before anchored az rule", "deny", mk('AZ_BIN=az; "$AZ_BIN" group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
 check("deny tracked literal executable var before require-mise mix", "deny", mk('MIX_BIN=mix; "$MIX_BIN" test'), INTERACTIVE_CLI, "[require-mise]")
 check("allow leading redirection before allowlisted docker compose pg_dump", "allow", mk("</dev/null docker compose exec -T db pg_dump -U postgres hourbun_dev > /tmp/x"), INTERACTIVE_CLI)
+
+# 3d. Round 2 review soundness & policy-matching regressions
+# R2-1: Clustered -o/-O options, redirections before script, and allow_if_regex alignment
+check("r2-1: deny bash -euo pipefail scripts/azure-staging reset-demo", "deny", mk("bash -euo pipefail scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("r2-1: deny bash -eo pipefail scripts/azure-staging reset-demo", "deny", mk("bash -eo pipefail scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("r2-1: deny bash +o errexit scripts/azure-staging reset-demo", "deny", mk("bash +o errexit scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("r2-1: deny bash -euoO pipefail extglob scripts/azure-staging reset-demo", "deny", mk("bash -euoO pipefail extglob scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("r2-1: deny bash </dev/null scripts/azure-staging reset-demo", "deny", mk("bash </dev/null scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("r2-1: ask bash -euo pipefail scripts/azure-staging destroy", "ask", mk("bash -euo pipefail scripts/azure-staging destroy"), INTERACTIVE_CLI, "[ask-azure-staging]")
+check("r2-1: allow bash -o errexit scripts/azure-staging deploy", "allow", mk("bash -o errexit scripts/azure-staging deploy"), INTERACTIVE_CLI)
+check("r2-1: allow bash -euo pipefail scripts/azure-staging deploy", "allow", mk("bash -euo pipefail scripts/azure-staging deploy"), INTERACTIVE_CLI)
+check("r2-1: allow bash -euo pipefail </dev/null scripts/azure-staging deploy", "allow", mk("bash -euo pipefail </dev/null scripts/azure-staging deploy"), INTERACTIVE_CLI)
+
+# R2-2: Function definition & call soundness
+check("r2-2: deny conditional shadowed mix() still evaluates literal mix ecto.drop", "deny", mk("false && mix() { :; }; mix ecto.drop"), INTERACTIVE_CLI, "[no-ecto-drop]")
+check("r2-2: deny unset -f mix still evaluates literal mix ecto.drop", "deny", mk("mix() { :; }; unset -f mix; mix ecto.drop"), INTERACTIVE_CLI, "[no-ecto-drop]")
+check("r2-2: deny path-qualified /usr/bin/mix does not match function mix()", "deny", mk("mix() { :; }; /usr/bin/mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny path-qualified ./f does not match function f()", "deny", mk("f() { cd /tmp; }; ./f; mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny unset -f f removes cd function", "deny", mk("f() { cd /tmp; }; unset -f f; f; mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny conditional func def keeps original repo_a", "deny", mk("false && f() { cd /tmp; }; f; mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny brace group func def escapes to parent", "deny", mk(f"{{ f() {{ cd {repo_a}; }}; }}; f; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny eval func def escapes to parent", "deny", mk(f"eval 'f() {{ cd {repo_a}; }}'; f; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny prefix env assign S=<repo_a> bound into func call", "deny", mk(f'f() {{ cd "$S"; }}; S="{repo_a}" f; mix test', cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-2: deny func executing positional args run mix ecto.drop", "deny", mk('run() { "$@"; }; run mix ecto.drop'), INTERACTIVE_CLI, "[no-ecto-drop]")
+check("r2-2: deny func executing positional args run az group delete", "deny", mk('run() { "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r2-2: deny func executing $1 $2 args", "deny", mk("run() { $1 $2; }; run mix ecto.drop"), INTERACTIVE_CLI, "[no-ecto-drop]")
+check("r2-2: deny func executing shift + $@ args", "deny", mk('run() { shift; "$@"; }; run tag az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r2-2: deny func mutating ambient TMPDIR invalidates TMPDIR", "deny", mk(f'f() {{ TMPDIR="{repo_a}"; }}; f; cd "$TMPDIR" && mix test', cwd=repo_b), {**INTERACTIVE_CLI, "TMPDIR": "/tmp"})
+
+# R2-3: AND-OR conditional merging (compound_redir, ! negation, exit/return/exec, full pipeline operand)
+check("r2-3: deny compound_redir transparent to conditional channels", "deny", mk("false && { cd /tmp; } >/dev/null || true; mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny leading ! swaps conditional channels (! cd repo_a || mix test)", "deny", mk(f"! cd {repo_a} || mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny leading ! on brace group swaps channels", "deny", mk(f"! {{ cd {repo_a}; }} || mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny leading ! on cd repo_b && mix test from repo_a", "deny", mk(f"! cd {repo_b} && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: allow cd repo_b || exit 1; mix test from repo_a", "allow", mk(f"cd {repo_b} || exit 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: allow cd repo_b || return 1; mix test from repo_a", "allow", mk(f"cd {repo_b} || return 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: allow cd repo_b || { echo no; exit 1; }; mix test from repo_a", "allow", mk(f"cd {repo_b} || {{ echo no; exit 1; }}; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: allow cd repo_b || exec echo fail; mix test from repo_a", "allow", mk(f"cd {repo_b} || exec echo fail; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: deny cd repo_b || exec >/dev/null; mix test (redir-only exec falls through)", "deny", mk(f"cd {repo_b} || exec >/dev/null; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny cd repo_b || exec mix test (exec target checked)", "deny", mk(f"cd {repo_b} || exec mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny cd repo_b || ( exit 1 ); mix test (subshell does not exit parent)", "deny", mk(f"cd {repo_b} || ( exit 1 ); mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: deny exit $(mix ecto.drop) still checks subst", "deny", mk("exit $(mix ecto.drop)", cwd=repo_a), INTERACTIVE_CLI, "[no-ecto-drop]")
+check("r2-3: allow cd repo_b && yes | mix test from repo_a", "allow", mk(f"cd {repo_b} && yes | mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: allow cd repo_b && echo hi | cat && mix test from repo_a", "allow", mk(f"cd {repo_b} && echo hi | cat && mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: deny cd repo_a && yes | mix test from repo_b", "deny", mk(f"cd {repo_a} && yes | mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+
+# R2-4: Loop break and continue transfer states
+check("r2-4: deny loop break accumulates repo_a into loop exit states", "deny", mk(f"while true; do cd {repo_a}; test -f x && break; cd /tmp; done; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-4: deny loop break inside brace group accumulates repo_a", "deny", mk(f"while true; do cd {repo_a}; test -f x && {{ echo hi; break; }}; cd /tmp; done; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-4: deny loop continue checks 2nd iteration in repo_a", "deny", mk(f"while test -f /tmp/x; do mix test; cd {repo_a}; test -f y && continue; cd /tmp; done", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r2-4: deny loop continue propagates repo_a to post-loop mix test", "deny", mk(f"while test -f /tmp/x; do cd {repo_a}; test -f y && continue; cd /tmp; done; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+
+# R2-5: then case / else case / do case openers
+check("r2-5: deny then case arm matches anchored az rule", "deny", mk("if true; then case x in a) echo ok;; b) az group delete -n rg;; esac; fi"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r2-5: deny else case arm matches anchored az rule", "deny", mk("if false; then echo ok; else case x in a) echo ok;; b) az group delete -n rg;; esac; fi"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r2-5: deny do case arm matches anchored az rule", "deny", mk("for i in 1; do case x in a) echo ok;; b) az group delete -n rg;; esac; done"), INTERACTIVE_CLI, "[no-az-delete]")
+
+# R2-6: read -p prompt implicit REPLY invalidation
+check("r2-6: deny read -p prompt invalidates implicit REPLY", "deny", mk('REPLY=/tmp; read -p prompt; cd "$REPLY" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("r2-6: deny piped read -p prompt invalidates implicit REPLY", "deny", mk(f'REPLY=/tmp; echo "{repo_a}" | read -p prompt; cd "$REPLY" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("r2-6: deny read -t 5 invalidates implicit REPLY", "deny", mk('REPLY=/tmp; read -t 5; cd "$REPLY" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+
+# R2-7: Preceding temporary HOME=<guarded> S=~ in prefix assignments
+check("r2-7: deny HOME=<repo_a> S=~ bash -c fails closed", "deny", mk(f'HOME="{repo_a}" S=~ bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env)
+check("r2-7: deny HOME=<repo_a> S=~/sub bash -c fails closed", "deny", mk(f'HOME="{repo_a}" S=~/sub bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env)
 
 # 4. Data commands, heredocs, comment stripping, allowlists
 check("allow rg mention", "allow", mk("rg 'mix ecto.drop' docs/"), INTERACTIVE_CLI)

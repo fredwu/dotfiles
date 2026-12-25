@@ -1782,9 +1782,50 @@ items = [
             0,
         ),
     ),
+    # R2-8: Quote-aware splitting for regex alternation inside quotes (0 failures), newline-separated non-inspect cmd (real failure), uppercase [DENY-...] pre-filter
+    (
+        "h-9", "t-hour-1", "r-hour-codex", 10, "command_execution", "completed", "2026-12-22T10:03:47.000Z",
+        make_payload(
+            'rg "too many clients|checkout timeout" lib',
+            'lib/db.ex:12: # handle too many clients or checkout timeout',
+            "2026-12-22T10:03:45.000Z",
+            "2026-12-22T10:03:47.000Z",
+            0,
+        ),
+    ),
+    (
+        "h-10", "t-hour-1", "r-hour-codex", 11, "command_execution", "completed", "2026-12-22T10:03:49.000Z",
+        make_payload(
+            "rg 'eaddrinuse|foo'",
+            'lib/server.ex:40: {:error, :eaddrinuse}',
+            "2026-12-22T10:03:47.000Z",
+            "2026-12-22T10:03:49.000Z",
+            0,
+        ),
+    ),
+    (
+        "h-11", "t-hour-1", "r-hour-grok", 12, "command_execution", "failed", "2026-12-23T10:01:30.000Z",
+        make_payload(
+            "cd /tmp/hourbun && cat README.md\nmix test test/app_test.exs",
+            "Failed to start Ranch listener: {:error, :eaddrinuse}",
+            "2026-12-23T10:01:20.000Z",
+            "2026-12-23T10:01:30.000Z",
+            1,
+        ),
+    ),
+    (
+        "h-12", "t-hour-1", "r-hour-grok", 13, "command_execution", "failed", "2026-12-23T10:01:35.000Z",
+        make_payload(
+            "mix ecto.drop",
+            "[DENY-RULE] Destructive database drop refused",
+            "2026-12-23T10:01:34.000Z",
+            "2026-12-23T10:01:35.000Z",
+            2,
+        ),
+    ),
     # Non-command item (must be ignored), old window item (must be excluded), other project item (must be excluded)
     (
-        "h-noncmd", "t-hour-1", "r-hour-grok", 10, "assistant_message", "completed", "2026-12-23T10:02:00.000Z",
+        "h-noncmd", "t-hour-1", "r-hour-grok", 14, "assistant_message", "completed", "2026-12-23T10:02:00.000Z",
         make_payload("mix test", "no matches found: ignored", "2026-12-23T10:01:50.000Z", "2026-12-23T10:02:00.000Z", 0),
     ),
     (
@@ -1833,16 +1874,16 @@ data = json.loads(res_json.stdout)
 assert data["projects_matched"] == ["hourbun", "inspiria"], data["projects_matched"]
 assert "~/.claude/projects/" in data["scope_note"], data["scope_note"]
 
-# Exact grand totals: 4 runs, 16 commands (7 inspiria + 9 hourbun)
+# Exact grand totals: 4 runs, 20 commands (7 inspiria + 13 hourbun)
 assert data["totals"] == {
     "runs": 4,
-    "commands": 16,
-    "wall_clock_seconds": 460.0,
+    "commands": 20,
+    "wall_clock_seconds": 475.0,
     "failures": {
-        "pre_tool_guard": 2,
+        "pre_tool_guard": 3,
         "zsh_nomatch": 1,
         "postgres_pool": 3,
-        "eaddrinuse": 1,
+        "eaddrinuse": 2,
         "build_lock": 1,
         "playwright_mise": 1,
     },
@@ -1865,13 +1906,13 @@ assert data["by_project"]["inspiria"] == {
 
 assert data["by_project"]["hourbun"] == {
     "runs": 2,
-    "commands": 9,
-    "wall_clock_seconds": 215.0,
+    "commands": 13,
+    "wall_clock_seconds": 230.0,
     "failures": {
-        "pre_tool_guard": 1,
+        "pre_tool_guard": 2,
         "zsh_nomatch": 0,
         "postgres_pool": 2,
-        "eaddrinuse": 0,
+        "eaddrinuse": 1,
         "build_lock": 1,
         "playwright_mise": 0,
     },
@@ -1890,13 +1931,20 @@ assert data["by_provider"]["codex"]["failures"] == {
 }, data["by_provider"]["codex"]["failures"]
 assert data["by_provider"]["antigravity"]["failures"]["eaddrinuse"] == 1
 assert data["by_provider"]["antigravity"]["failures"]["playwright_mise"] == 1
-assert data["by_provider"]["grok"]["failures"]["postgres_pool"] == 2
+assert data["by_provider"]["grok"]["failures"] == {
+    "pre_tool_guard": 1,
+    "zsh_nomatch": 0,
+    "postgres_pool": 2,
+    "eaddrinuse": 1,
+    "build_lock": 0,
+    "playwright_mise": 0,
+}, data["by_provider"]["grok"]["failures"]
 
 # Exact top wall-clock command categories ordering and totals
 assert data["top_command_categories"] == [
     {"category": "scripts/verify", "count": 1, "wall_clock_seconds": 120.0},
     {"category": "gh", "count": 2, "wall_clock_seconds": 92.0},
-    {"category": "mix test", "count": 4, "wall_clock_seconds": 70.0},
+    {"category": "mix test", "count": 5, "wall_clock_seconds": 80.0},
     {"category": "mix dialyzer", "count": 1, "wall_clock_seconds": 50.0},
     {"category": "mix credo", "count": 1, "wall_clock_seconds": 40.0},
     {"category": "mix sobelow", "count": 1, "wall_clock_seconds": 15.0},
