@@ -446,7 +446,7 @@ def find_heredoc_ops_on_line(line, in_sq=False, in_dq=False, in_ansic=False, ari
             i += 1
             continue
         if not in_sq and not in_dq:
-            if ch == "#" and arith_depth == 0 and (i == 0 or line[i - 1] in (" ", "\t", ";", "(", "{")):
+            if ch == "#" and arith_depth == 0 and (i == 0 or line[i - 1] in (" ", "\t", ";", "(")):
                 break
             if ch == "$" and i + 2 < n and line[i + 1 : i + 3] == "((":
                 arith_depth += 1
@@ -604,7 +604,7 @@ def extract_unquoted_heredoc_substs(body):
                 elif c2 == '"' and not sub_sq:
                     sub_dq = not sub_dq
                 elif not sub_sq and not sub_dq:
-                    if c2 == "#" and (j == i + 2 or body[j - 1] in (" ", "\t", "\n", ";", "(", "{", "|", "&")):
+                    if c2 == "#" and (j == i + 2 or body[j - 1] in (" ", "\t", "\n", ";", "(", "|", "&")):
                         while j < n and body[j] != "\n":
                             j += 1
                         continue
@@ -690,7 +690,7 @@ def strip_unquoted_comment(segment):
             i += 1
             continue
         if not in_sq and not in_dq and ch == "#":
-            if i == 0 or segment[i - 1] in (" ", "\t", ";", "(", "{"):
+            if i == 0 or segment[i - 1] in (" ", "\t", ";", "("):
                 break
         out.append(ch)
         i += 1
@@ -816,7 +816,7 @@ def split_top_level(cmd):
                 elif c2 == '"' and not sub_sq:
                     sub_dq = not sub_dq
                 elif not sub_sq and not sub_dq:
-                    if c2 == "#" and (j == i + 2 or cmd[j - 1] in (" ", "\t", "\n", ";", "(", "{", "|", "&")):
+                    if c2 == "#" and (j == i + 2 or cmd[j - 1] in (" ", "\t", "\n", ";", "(", "|", "&")):
                         while j < n and cmd[j] != "\n":
                             j += 1
                         continue
@@ -898,7 +898,7 @@ def split_top_level(cmd):
                     elif c2 == '"' and not sub_sq:
                         sub_dq = not sub_dq
                     elif not sub_sq and not sub_dq:
-                        if c2 == "#" and (j == i + 1 or cmd[j - 1] in (" ", "\t", "\n", ";", "(", "{", "|", "&")):
+                        if c2 == "#" and (j == i + 1 or cmd[j - 1] in (" ", "\t", "\n", ";", "(", "|", "&")):
                             while j < n and cmd[j] != "\n":
                                 j += 1
                             continue
@@ -965,7 +965,7 @@ def split_top_level(cmd):
                     elif c2 == '"' and not sub_sq:
                         sub_dq = not sub_dq
                     elif not sub_sq and not sub_dq:
-                        if c2 == "#" and (j == i + 1 or cmd[j - 1] in (" ", "\t", "\n", ";", "(", "{", "|", "&")):
+                        if c2 == "#" and cmd[j - 1] in (" ", "\t", "\n", ";", "(", "|", "&"):
                             while j < n and cmd[j] != "\n":
                                 j += 1
                             continue
@@ -1414,14 +1414,21 @@ def _consume_proc_subst_end(rich_tokens, idx):
     return n, False
 
 
+HARMLESS_FD_DUP_OPS = frozenset({">&", "1>&", "2>&"})
+HARMLESS_DEVNULL_OUT_OPS = frozenset({">", "1>", "2>", "&>", ">>", "1>>", "2>>", "&>>", ">|", "1>|", "2>|"})
+
+
 def _rich_redirection_step_checked(rich_tokens, idx):
-    """If `rich_tokens[idx]` starts with an unquoted shell redirection operator (or process substitution),
+    """If `rich_tokens[idx]` starts with an unquoted shell redirection operator,
     return `(tokens_consumed, balanced)`, else `(0, True)`.
+    Standalone process substitutions (`<(...)` / `>(...)`) are positional arguments, NOT redirections.
     """
     rt = rich_tokens[idx]
     if not rt or rt[0][1] != "u":
         return 0, True
     first_u = rt[0][0]
+    if _starts_with_unquoted_proc_subst(rt):
+        return 0, True
     if len(rt) == 1 and REDIR_OP_ONLY_RE.match(first_u):
         if idx + 1 < len(rich_tokens):
             if _starts_with_unquoted_proc_subst(rich_tokens[idx + 1]):
@@ -1429,10 +1436,13 @@ def _rich_redirection_step_checked(rich_tokens, idx):
                 return end_idx - idx, balanced
             return 2, True
         return 1, True
-    if _starts_with_unquoted_proc_subst(rt):
-        end_idx, balanced = _consume_proc_subst_end(rich_tokens, idx)
-        return end_idx - idx, balanced
-    if REDIR_OP_PREFIX_RE.match(first_u):
+    m_pref = REDIR_OP_PREFIX_RE.match(first_u)
+    if m_pref:
+        rest_u = first_u[m_pref.end() :]
+        if rest_u.startswith("<(") or rest_u.startswith(">("):
+            synthetic_head = [(rest_u, "u")] + rt[1:]
+            end_idx, balanced = _consume_proc_subst_end([synthetic_head] + rich_tokens[idx + 1 :], 0)
+            return end_idx, balanced
         return 1, True
     return 0, True
 
@@ -1443,22 +1453,102 @@ def _rich_redirection_step(rich_tokens, idx):
     return step
 
 
-def _segment_has_redirection(rich_tokens, attached_heredocs):
-    """Return True if a command segment has any attached heredoc, redirection, or process substitution."""
+def _is_failable_redirection(rich_tokens, idx, step):
+    """Return True if the redirection starting at `rich_tokens[idx]` (consuming `step` tokens) can fail at runtime.
+    Only pure standard-descriptor duplications (`>&2`, `1>&2`, `2>&1`, `>&1`, etc.) and output redirections
+    to literal `/dev/null` (`>/dev/null`, `1>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>>/dev/null`, `2>>/dev/null`, etc.)
+    are treated as non-failable.
+    """
+    if step <= 0 or step > 2:
+        return True
+    rt = rich_tokens[idx]
+    if not rt or rt[0][1] != "u":
+        return True
+    first_u = rt[0][0]
+    if step == 2:
+        if len(rt) != 1 or not REDIR_OP_ONLY_RE.match(first_u) or idx + 1 >= len(rich_tokens):
+            return True
+        op_str = first_u
+        target_rt = rich_tokens[idx + 1]
+    else:
+        if len(rt) == 1 and REDIR_OP_ONLY_RE.match(first_u):
+            # Dangling operator with no target.
+            return True
+        m_pref = REDIR_OP_PREFIX_RE.match(first_u)
+        if not m_pref:
+            return True
+        op_str = m_pref.group(0)
+        tail_u = first_u[m_pref.end() :]
+        target_rt = ([(tail_u, "u")] if tail_u else []) + rt[1:]
+    if not target_rt:
+        return True
+    if _starts_with_unquoted_proc_subst(target_rt) or _rich_has_expandable_dollar_or_bt(target_rt):
+        return True
+    target_txt = _rich_text(target_rt)
+    if op_str in HARMLESS_FD_DUP_OPS and target_txt in ("1", "2"):
+        return False
+    if op_str in HARMLESS_DEVNULL_OUT_OPS and target_txt == "/dev/null":
+        return False
+    return True
+
+
+def _segment_has_failable_redirection(rich_tokens, attached_heredocs=None):
+    """Return True if a command segment has any attached heredoc, process substitution, or failable redirection."""
     if attached_heredocs:
         return True
-    for i in range(len(rich_tokens)):
-        if _rich_redirection_step(rich_tokens, i) > 0:
+    i = 0
+    n = len(rich_tokens)
+    while i < n:
+        if _starts_with_unquoted_proc_subst(rich_tokens[i]):
             return True
+        step, balanced = _rich_redirection_step_checked(rich_tokens, i)
+        if step > 0:
+            if not balanced or _is_failable_redirection(rich_tokens, i, step):
+                return True
+            i += step
+            continue
+        i += 1
+    return False
+
+
+def _compound_redir_is_failable(content, merged_heredocs=None):
+    """Return True if a compound command's trailing redirection segment (`compound_redir`) can fail."""
+    rts = tokenize_rich(strip_unquoted_comment(content))
+    if not rts:
+        return False
+    hd_map = merged_heredocs or {}
+    i = 0
+    n = len(rts)
+    while i < n:
+        txt = _rich_text(rts[i])
+        if txt in hd_map or (txt.startswith("__PRE_TOOL_GUARD_HEREDOC_") and txt.endswith("__")):
+            return True
+        if _starts_with_unquoted_proc_subst(rts[i]):
+            return True
+        step, balanced = _rich_redirection_step_checked(rts, i)
+        if step <= 0 or not balanced or _is_failable_redirection(rts, i, step):
+            return True
+        i += step
     return False
 
 
 def _token_redirection_step(tokens, idx):
     """Plain-token fallback when rich_tokens is unavailable (e.g. after `env -S`)."""
     t = tokens[idx]
+    if t.startswith("<(") or t.startswith(">("):
+        return 0
     if REDIR_OP_ONLY_RE.match(t):
+        if idx + 1 < len(tokens) and (tokens[idx + 1].startswith("<(") or tokens[idx + 1].startswith(">(")):
+            end_idx, _bal = _consume_proc_subst_end([[(tok, "u")] for tok in tokens], idx + 1)
+            return end_idx - idx
         return 2 if idx + 1 < len(tokens) else 1
-    if REDIR_OP_PREFIX_RE.match(t):
+    m_pref = REDIR_OP_PREFIX_RE.match(t)
+    if m_pref:
+        rest = t[m_pref.end() :]
+        if rest.startswith("<(") or rest.startswith(">("):
+            synth = [[(rest, "u")]] + [[(tok, "u")] for tok in tokens[idx + 1 :]]
+            end_idx, _bal = _consume_proc_subst_end(synth, 0)
+            return end_idx
         return 1
     return 0
 
@@ -1486,7 +1576,9 @@ def _expand_cmd_head_rich(rt, cwd, oldpwd, shell_vars):
 
 
 def _strip_redirections_from_tokens(tokens, rich_tokens=None):
-    """Return a copy of `tokens` with unquoted shell redirections removed."""
+    """Return a copy of `tokens` with unquoted shell redirections removed.
+    Standalone process substitutions (`<(...)` / `>(...)`) are preserved as single positional arguments.
+    """
     n = len(tokens)
     rts = rich_tokens if (rich_tokens is not None and len(rich_tokens) == n) else None
     out = []
@@ -1495,6 +1587,16 @@ def _strip_redirections_from_tokens(tokens, rich_tokens=None):
         rstep = _rich_redirection_step(rts, i) if rts is not None else _token_redirection_step(tokens, i)
         if rstep:
             i += rstep
+            continue
+        if rts is not None and _starts_with_unquoted_proc_subst(rts[i]):
+            end_idx, _bal = _consume_proc_subst_end(rts, i)
+            out.append(" ".join(tokens[i:end_idx]))
+            i = end_idx
+            continue
+        if rts is None and (tokens[i].startswith("<(") or tokens[i].startswith(">(")):
+            end_idx, _bal = _consume_proc_subst_end([[(tok, "u")] for tok in tokens], i)
+            out.append(" ".join(tokens[i:end_idx]))
+            i = end_idx
             continue
         out.append(tokens[i])
         i += 1
@@ -3621,111 +3723,57 @@ def _dq_escape(s):
 
 
 MAX_SHIFT_OFFSETS = 6
+MAX_SHIFT_PATHS = 12
 EXIT_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 BARE_FD_RE = re.compile(r"^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$")
 
 
+def _extract_exit_or_return_args(cmd_rts):
+    """Extract non-redirection positional argument rich tokens of `exit`/`return`."""
+    args = []
+    i = 1
+    n = len(cmd_rts)
+    while i < n:
+        rstep = _rich_redirection_step(cmd_rts, i)
+        if rstep:
+            i += rstep
+            continue
+        args.append(cmd_rts[i])
+        i += 1
+    return args
+
+
 def _is_valid_exit_or_return_args(cmd_rts):
-    """Return True iff `exit`/`return` has 0 arguments or 1 literal integer argument."""
-    if len(cmd_rts) <= 1:
+    """Return True iff `exit`/`return` has 0 arguments or 1 literal integer argument (ignoring redirections)."""
+    args = _extract_exit_or_return_args(cmd_rts)
+    if len(args) == 0:
         return True
-    if len(cmd_rts) == 2:
-        return bool(EXIT_INT_RE.match(_rich_text(cmd_rts[1])))
+    if len(args) == 1:
+        return bool(EXIT_INT_RE.match(_rich_text(args[0])))
     return False
 
 
-def _collect_reachable_shift_offsets(body, num_args):
-    """Collect conservative reachable positional-argument shift offsets from real `shift` commands
-    in the current shell of a function body (excluding subshells, comments, non-command args, and
-    shifts exceeding `num_args`). Always includes `0` (unshifted).
+def _classify_return_status(cmd_rts):
+    """Classify a `return` command's exit status channel:
+    literal `0` -> `'true'`; literal `1..255` -> `'false'`; no arg / dynamic / unknown -> `'both'`.
     """
-    offsets = {0}
-    if num_args <= 1:
-        return [0]
-
-    def _scan(text, loop_depth=0, case_depth=0, sdepth=0):
-        nonlocal offsets
-        if sdepth > 6 or len(offsets) >= MAX_SHIFT_OFFSETS:
-            return
-        cur_loop = loop_depth
-        cur_case = case_depth
-        for kind, content, _prev_op, next_op in split_top_level(text):
-            if kind == "group":
-                if cur_case == 0 and next_op in ("|", "|&", "&"):
-                    continue
-                _scan(content, cur_loop, cur_case, sdepth + 1)
-                continue
-            if kind != "cmd":
-                continue
-            rts = tokenize_rich(strip_unquoted_comment(content))
-            if not rts:
-                continue
-            raw_head = _rich_text(rts[0])
-            if raw_head in ("for", "select", "while", "until"):
-                cur_loop += 1
-            elif raw_head in ("if", "then", "elif", "else", "do", "!") and len(rts) >= 2 and _rich_text(rts[1]) in ("for", "select", "while", "until"):
-                cur_loop += 1
-            elif raw_head == "done":
-                cur_loop = max(0, cur_loop - 1)
-                continue
-            if raw_head == "case" or (raw_head in ("then", "elif", "else", "do", "!") and len(rts) >= 2 and _rich_text(rts[1]) == "case"):
-                cur_case += 1
-            elif raw_head == "esac":
-                cur_case = max(0, cur_case - 1)
-                continue
-            if cur_case == 0 and next_op in ("|", "|&", "&"):
-                continue
-            stripped = _strip_shell_prefixes_rich(rts, in_case=(cur_case > 0))
-            if not stripped:
-                continue
-            _assigns, rest = _split_leading_assigns_rich(stripped)
-            if not rest:
-                continue
-            cmd_rts, is_lookup = _strip_builtin_prefixes_rich(rest)
-            if is_lookup or not cmd_rts:
-                continue
-            if _rich_text(cmd_rts[0]) != "shift":
-                continue
-            # Extract non-redirection arguments to `shift`.
-            s_args = []
-            si = 1
-            while si < len(cmd_rts):
-                rstep = _rich_redirection_step(cmd_rts, si)
-                if rstep:
-                    si += rstep
-                    continue
-                s_args.append(_rich_text(cmd_rts[si]))
-                si += 1
-            if not s_args:
-                step = 1
-            elif len(s_args) == 1 and s_args[0].isdigit():
-                step = int(s_args[0])
-            else:
-                # Dynamic or non-literal `shift` arg: conservatively include bounded offsets.
-                for k in range(1, min(num_args, MAX_SHIFT_OFFSETS)):
-                    offsets.add(k)
-                continue
-            if step <= 0:
-                continue
-            if cur_loop > 0:
-                changed = True
-                while changed and len(offsets) < MAX_SHIFT_OFFSETS:
-                    new_offs = {o + step for o in offsets if 0 < o + step < num_args} - offsets
-                    if not new_offs:
-                        changed = False
-                    else:
-                        offsets |= new_offs
-            else:
-                offsets |= {o + step for o in list(offsets) if 0 < o + step < num_args}
-
-    _scan(body)
-    return sorted(offsets)[:MAX_SHIFT_OFFSETS]
+    args = _extract_exit_or_return_args(cmd_rts)
+    if len(args) != 1:
+        return "both"
+    txt = _rich_text(args[0])
+    if not EXIT_INT_RE.match(txt):
+        return "both"
+    val = int(txt)
+    if val == 0:
+        return "true"
+    if 1 <= val <= 255:
+        return "false"
+    return "both"
 
 
-def _substitute_func_pos_args(body, call_args, apply_shifts=False):
-    """Substitute positional arguments (`$@`, `$*`, `$1`..`$N`, `${@:K}`) into a function body,
-    handling single/double quotes and unquoted `#` comments.
-    When `apply_shifts=True`, also tracks sequential command-position `shift` statements.
+def _substitute_func_pos_args(body, call_args):
+    """Substitute positional arguments (`$@`, `$*`, `$1`..`$N`, `${@:K}`) into a function body
+    at a fixed argument slice, handling single/double quotes and unquoted `#` comments.
     """
     cur_args = list(call_args)
     out = []
@@ -3763,22 +3811,6 @@ def _substitute_func_pos_args(body, call_args, apply_shifts=False):
     re_pos_ref = re.compile(
         r'^\$(?:([@*])|([1-9])|\{(?:([@*])|([1-9][0-9]*))(?::([0-9]+)(?::([0-9]+))?)?\})'
     )
-    re_shift = re.compile(r"^shift(?:\s+([0-9]+))?(?=$|[\s;&|)}])")
-
-    def _is_cmd_pos_for_shift(pos):
-        k = pos - 1
-        while k >= 0 and body[k] in (" ", "\t"):
-            k -= 1
-        if k < 0 or body[k] in (";", "\n", "&", "|", "{"):
-            return True
-        # Check for preceding shell keyword (`then`, `do`, `else`) at word boundary.
-        for kw in ("then", "do", "else"):
-            kw_len = len(kw)
-            start_kw = k - kw_len + 1
-            if start_kw >= 0 and body[start_kw : k + 1] == kw:
-                if start_kw == 0 or body[start_kw - 1] in " \t\r\n;|&({":
-                    return True
-        return False
 
     while i < n:
         ch = body[i]
@@ -3812,7 +3844,7 @@ def _substitute_func_pos_args(body, call_args, apply_shifts=False):
             out.append(ch)
             i += 1
             continue
-        if not in_sq and not in_dq and ch == "#" and (i == 0 or body[i - 1] in " \t\r\n;|&({"):
+        if not in_sq and not in_dq and ch == "#" and (i == 0 or body[i - 1] in " \t\r\n;|&("):
             j_c = i
             while j_c < n and body[j_c] != "\n":
                 j_c += 1
@@ -3844,18 +3876,635 @@ def _substitute_func_pos_args(body, call_args, apply_shifts=False):
                 out.append(_resolve_pos(sa, ns, m_pr.group(5), m_pr.group(6), False, in_dq))
                 i += m_pr.end()
                 continue
-        if apply_shifts and not in_sq and not in_dq and ch == "s" and _is_cmd_pos_for_shift(i):
-            m_sh = re_shift.match(body[i:])
-            if m_sh:
-                cnt = int(m_sh.group(1)) if m_sh.group(1) else 1
-                if cnt <= len(cur_args):
-                    cur_args = cur_args[cnt:]
-                out.append(":")
-                i += m_sh.end()
-                continue
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _extract_shift_spec(rts, in_case=False):
+    """If `rts` represents a real `shift` command, return `(step_or_None, has_failable_redir)`, else None."""
+    if not rts:
+        return None
+    stripped = _strip_shell_prefixes_rich(rts, in_case=in_case)
+    if not stripped:
+        return None
+    _assigns, rest = _split_leading_assigns_rich(stripped)
+    if not rest:
+        return None
+    cmd_rts, is_lookup = _strip_builtin_prefixes_rich(rest)
+    if is_lookup or not cmd_rts or _rich_text(cmd_rts[0]) != "shift":
+        return None
+    s_args = []
+    si = 1
+    while si < len(cmd_rts):
+        rstep = _rich_redirection_step(cmd_rts, si)
+        if rstep:
+            si += rstep
+            continue
+        if _starts_with_unquoted_proc_subst(cmd_rts[si]):
+            end_idx, _bal = _consume_proc_subst_end(cmd_rts, si)
+            s_args.append(cmd_rts[si])
+            si = end_idx
+            continue
+        s_args.append(cmd_rts[si])
+        si += 1
+    if not s_args:
+        step = 1
+    elif len(s_args) == 1 and not _rich_has_expandable_dollar_or_bt(s_args[0]) and _rich_text(s_args[0]).isdigit():
+        step = int(_rich_text(s_args[0]))
+    else:
+        step = None
+    hd_tokens = [
+        _rich_text(r)
+        for r in rts
+        if _rich_text(r).startswith("__PRE_TOOL_GUARD_HEREDOC_") and _rich_text(r).endswith("__")
+    ]
+    has_fail_redir = _segment_has_failable_redirection(rts, hd_tokens)
+    return step, has_fail_redir
+
+
+def _apply_shift_to_offset(off, step, has_fail_redir, num_args):
+    """Apply `shift [step]` to a single offset `off`. Returns `(true_offs, false_offs)` allowing `k == num_args`."""
+    if step is None:
+        return set(range(off, num_args + 1)), {off}
+    if off + step <= num_args:
+        return {off + step}, ({off} if has_fail_redir else set())
+    return set(), {off}
+
+
+def _find_matching_done_idx(items, start_idx):
+    """Find the index of the `done` closing the loop opened at `items[start_idx]`."""
+    depth = 0
+    for k in range(start_idx, len(items)):
+        kind, content, _p, _n = items[k]
+        if kind != "cmd":
+            continue
+        toks = tokenize(strip_unquoted_comment(content))
+        if not toks:
+            continue
+        raw_head = toks[0]
+        if raw_head in ("for", "select", "while", "until"):
+            depth += 1
+        elif raw_head in ("if", "then", "elif", "else", "do", "!", "time"):
+            j = 1
+            while j < len(toks) and toks[j] in ("!", "time", "-p"):
+                j += 1
+            if j < len(toks) and toks[j] in ("for", "select", "while", "until"):
+                depth += 1
+        elif raw_head == "done":
+            depth -= 1
+            if depth <= 0:
+                return k
+    return len(items) - 1
+
+
+def _collect_loop_shift_specs(loop_items, sdepth=0):
+    """Collect `(step_or_None, has_failable_redir)` for all current-shell `shift` commands inside a loop slice."""
+    if sdepth > 6:
+        return [(None, True)]
+    specs = []
+    case_depth = 0
+    for kind, content, _p, next_op in loop_items:
+        if kind == "group":
+            if case_depth == 0 and next_op in ("|", "|&", "&"):
+                continue
+            specs.extend(_collect_loop_shift_specs(split_top_level(content), sdepth + 1))
+            continue
+        if kind != "cmd":
+            continue
+        rts = tokenize_rich(strip_unquoted_comment(content))
+        if not rts:
+            continue
+        raw_head = _rich_text(rts[0])
+        if raw_head == "case" or (
+            raw_head in ("if", "then", "elif", "else", "do", "!", "time")
+            and len(rts) >= 2
+            and _rich_text(rts[1]) == "case"
+        ):
+            case_depth += 1
+        elif raw_head == "esac":
+            case_depth = max(0, case_depth - 1)
+            continue
+        if case_depth == 0 and next_op in ("|", "|&", "&"):
+            continue
+        sp = _extract_shift_spec(rts, in_case=(case_depth > 0))
+        if sp is not None:
+            specs.append(sp)
+    return specs
+
+
+def _compute_loop_reachable_offsets(entry_offs, specs, num_args, max_offsets):
+    """Compute fixed-point reachable shift offsets for a loop, flagging overflow if cap is exceeded."""
+    offs = set(entry_offs)
+    ovf = False
+    if any(step is None for step, _fr in specs):
+        min_k = min(offs) if offs else 0
+        all_offs = set(range(min_k, num_args + 1))
+        if len(all_offs) > max_offsets:
+            return set(sorted(all_offs)[:max_offsets]), True
+        return all_offs, False
+    changed = True
+    while changed:
+        changed = False
+        new_offs = set()
+        for o in offs:
+            for step, _fr in specs:
+                if step > 0 and o + step <= num_args and (o + step) not in offs:
+                    new_offs.add(o + step)
+        if new_offs:
+            offs |= new_offs
+            if len(offs) > max_offsets:
+                ovf = True
+                offs = set(sorted(offs)[:max_offsets])
+                break
+            changed = True
+    return offs, ovf
+
+
+def _expand_func_body_with_shifts(fbody, call_args, max_offsets=MAX_SHIFT_OFFSETS, max_paths=MAX_SHIFT_PATHS):
+    """Per-position shift-offset expansion of a function body.
+    Tracks active positional-argument offsets at each position across unconditional `shift`,
+    `&&`/`||` chains, `if`/`elif`/`else`/`fi`, `case`/`esac`, brace groups, subshells, and loops.
+    Allows fully shifted offset `k == len(call_args)` (where `"$@"` expands to empty).
+    Returns `(expanded_bodies: list[str], overflow: bool)` where `overflow=True` indicates reachable
+    offsets or paths exceeded the exploration cap and callers must fail closed if no explored body denies.
+    """
+    if "shift" not in fbody:
+        return [_substitute_func_pos_args(fbody, call_args)], False
+
+    num_args = len(call_args)
+    overflow = False
+
+    def _op_sep(next_op, has_more):
+        if next_op == "negate_prefix":
+            return " "
+        if next_op is None:
+            return " " if has_more else ""
+        if next_op == "\n":
+            return "\n"
+        return f" {next_op} "
+
+    def _cap_paths(path_list):
+        nonlocal overflow
+        dedup = []
+        seen = set()
+        for ch, off in path_list:
+            key = ("".join(ch), off)
+            if key not in seen:
+                seen.add(key)
+                dedup.append((ch, off))
+        distinct_offs = sorted({off for _ch, off in dedup})
+        if len(distinct_offs) > max_offsets:
+            overflow = True
+            allowed = set(distinct_offs[:max_offsets])
+            dedup = [(ch, off) for ch, off in dedup if off in allowed]
+        if len(dedup) > max_paths:
+            overflow = True
+            # Preserve at least one path per distinct offset first, then fill up to max_paths.
+            by_off = {}
+            for item in dedup:
+                by_off.setdefault(item[1], []).append(item)
+            kept = []
+            for o in sorted(by_off.keys()):
+                if by_off[o] and len(kept) < max_paths:
+                    kept.append(by_off[o].pop(0))
+            for o in sorted(by_off.keys()):
+                for item in by_off[o]:
+                    if len(kept) >= max_paths:
+                        break
+                    kept.append(item)
+            dedup = kept
+        return dedup
+
+    def _cap_cpaths(cpath_list):
+        nonlocal overflow
+        dedup = []
+        seen = set()
+        all_offs = set()
+        for ch, t_offs, f_offs in cpath_list:
+            t_set = set(t_offs)
+            f_set = set(f_offs)
+            union_o = sorted(t_set | f_set)
+            if len(union_o) > max_offsets:
+                overflow = True
+                allowed_u = set(union_o[:max_offsets])
+                t_set &= allowed_u
+                f_set &= allowed_u
+            key = ("".join(ch), frozenset(t_set), frozenset(f_set))
+            if key not in seen:
+                seen.add(key)
+                dedup.append((ch, frozenset(t_set), frozenset(f_set)))
+                all_offs |= t_set | f_set
+        if len(all_offs) > max_offsets:
+            overflow = True
+            allowed_all = set(sorted(all_offs)[:max_offsets])
+            trimmed = []
+            for ch, t_o, f_o in dedup:
+                nt = frozenset(t_o & allowed_all)
+                nf = frozenset(f_o & allowed_all)
+                if nt or nf:
+                    trimmed.append((ch, nt, nf))
+            dedup = trimmed
+        if len(dedup) > max_paths:
+            overflow = True
+            dedup = dedup[:max_paths]
+        return dedup
+
+    def _expand_seq(seq_items, entry_paths, allow_loop_expand=True, depth=0):
+        nonlocal overflow
+        if depth > 6:
+            overflow = True
+            return entry_paths
+        seq = [it for it in seq_items if it[0] != "subst"]
+        paths = _cap_paths(entry_paths)
+        cpaths = None
+        in_cond = False
+        pipe_prev_op = None
+        pipe_negated = False
+        cf_stack = []
+
+        def _append_dormant(txt):
+            if not txt:
+                return
+            for fr in cf_stack:
+                if fr["kind"] == "if":
+                    if fr["cond_paths"] is not None:
+                        fr["cond_paths"] = [(ch + [txt], o) for ch, o in fr["cond_paths"]]
+                    fr["exit_paths"] = [(ch + [txt], o) for ch, o in fr["exit_paths"]]
+                elif fr["kind"] == "case":
+                    fr["pre_paths"] = [(ch + [txt], o) for ch, o in fr["pre_paths"]]
+                    fr["exit_paths"] = [(ch + [txt], o) for ch, o in fr["exit_paths"]]
+
+        def _flush_cond():
+            nonlocal paths, cpaths, in_cond
+            if not in_cond:
+                return
+            out_p = []
+            for ch, t_o, f_o in cpaths:
+                for k in sorted(t_o | f_o):
+                    out_p.append((ch, k))
+            paths = _cap_paths(out_p)
+            cpaths = None
+            in_cond = False
+
+        idx = 0
+        n_seq = len(seq)
+        while idx < n_seq:
+            cur_idx = idx
+            idx += 1
+            kind, content, prev_op, next_op = seq[cur_idx]
+
+            if kind == "cmd" and next_op == "negate_prefix" and content.strip() == "!":
+                pipe_negated = not pipe_negated
+                if in_cond:
+                    cpaths = [(ch + ["! "], t_o, f_o) for ch, t_o, f_o in cpaths]
+                else:
+                    paths = [(ch + ["! "], o) for ch, o in paths]
+                _append_dormant("! ")
+                continue
+
+            if prev_op == "compound_redir":
+                continue
+
+            is_pipe_cont = prev_op in ("|", "|&")
+            if not is_pipe_cont:
+                if prev_op in (";", "\n", "&"):
+                    _flush_cond()
+                pipe_prev_op = prev_op
+
+            # Handle compound items (`group`, `subshell`, `funcdef`) with optional trailing `compound_redir`.
+            if kind in ("group", "subshell", "funcdef"):
+                redir_content = None
+                eff_next_op = next_op
+                if idx < n_seq and seq[idx][0] == "cmd" and seq[idx][2] == "compound_redir":
+                    redir_content = seq[idx][1]
+                    eff_next_op = seq[idx][3]
+                    idx += 1
+                has_more = idx < n_seq
+                sep = _op_sep(eff_next_op, has_more)
+                strictly_child = eff_next_op in ("|", "|&", "&")
+                is_last_pipe = is_pipe_cont and not strictly_child
+                next_is_andor = eff_next_op in ("&&", "||")
+                seg_negated = pipe_negated
+                if eff_next_op not in ("|", "|&"):
+                    pipe_negated = False
+                eff_prev = pipe_prev_op if is_pipe_cont else prev_op
+                redir_suffix = f" {redir_content}" if redir_content else ""
+                redir_failable = bool(redir_content and _compound_redir_is_failable(redir_content))
+
+                def _expand_compound_at(off):
+                    if kind == "funcdef":
+                        fnames, inner, is_sub = content
+                        body_wrap = f"( {inner} )" if is_sub else f"{{ {inner}; }}"
+                        return [(f"function {' '.join(fnames)} {body_wrap}{redir_suffix}{sep}", {off}, {off})]
+                    sub_items = split_top_level(content)
+                    res_paths = _expand_seq(sub_items, [([], off)], allow_loop_expand=allow_loop_expand, depth=depth + 1)
+                    out_variants = []
+                    for r_ch, r_off in res_paths:
+                        r_txt = "".join(r_ch).strip()
+                        if kind == "subshell":
+                            wrapped = f"( {r_txt} ){redir_suffix}{sep}"
+                            out_variants.append((wrapped, {off}, {off}))
+                        else:
+                            wrapped = f"{{ {r_txt}; }}{redir_suffix}{sep}"
+                            if strictly_child:
+                                out_variants.append((wrapped, {off}, {off}))
+                            else:
+                                o_set = {r_off}
+                                if is_last_pipe or redir_failable:
+                                    o_set |= {off}
+                                out_variants.append((wrapped, o_set, o_set))
+                    return out_variants
+
+                rep_txt = None
+                if not in_cond:
+                    if next_is_andor:
+                        new_cp = []
+                        for ch, off in paths:
+                            for txt_v, t_v, f_v in _expand_compound_at(off):
+                                if rep_txt is None:
+                                    rep_txt = txt_v
+                                new_cp.append((ch + [txt_v], frozenset(t_v), frozenset(f_v)))
+                        cpaths = _cap_cpaths(new_cp)
+                        in_cond = True
+                    else:
+                        new_p = []
+                        for ch, off in paths:
+                            for txt_v, t_v, f_v in _expand_compound_at(off):
+                                if rep_txt is None:
+                                    rep_txt = txt_v
+                                for no in sorted(t_v | f_v):
+                                    new_p.append((ch + [txt_v], no))
+                        paths = _cap_paths(new_p)
+                else:
+                    new_cp = []
+                    for ch, t_o, f_o in cpaths:
+                        act = t_o if eff_prev == "&&" else (f_o if eff_prev == "||" else (t_o | f_o))
+                        if not act:
+                            fallback_off = min(t_o | f_o) if (t_o | f_o) else 0
+                            fb_txt = _expand_compound_at(fallback_off)[0][0]
+                            if rep_txt is None:
+                                rep_txt = fb_txt
+                            new_cp.append((ch + [fb_txt], t_o, f_o))
+                            continue
+                        for off in sorted(act):
+                            for txt_v, t_v, f_v in _expand_compound_at(off):
+                                if rep_txt is None:
+                                    rep_txt = txt_v
+                                if eff_prev == "&&":
+                                    nt, nf = frozenset(t_v), frozenset(f_o | f_v)
+                                elif eff_prev == "||":
+                                    nt, nf = frozenset(t_o | t_v), frozenset(f_v)
+                                else:
+                                    nt, nf = frozenset(t_v), frozenset(f_v)
+                                new_cp.append((ch + [txt_v], nt, nf))
+                    cpaths = _cap_cpaths(new_cp)
+                    if not next_is_andor and eff_next_op not in ("|", "|&"):
+                        _flush_cond()
+                _append_dormant(rep_txt)
+                continue
+
+            # `kind == "cmd"`
+            clean_seg = strip_unquoted_comment(content)
+            raw_toks = tokenize(clean_seg)
+            raw_head = raw_toks[0] if raw_toks else ""
+            has_more = idx < n_seq
+            sep = _op_sep(next_op, has_more)
+
+            # Control-flow frame transitions (`if`/`then`/`elif`/`else`/`fi`, `case`/`esac`).
+            if raw_head == "if":
+                _flush_cond()
+                cf_stack.append({"kind": "if", "cond_paths": None, "exit_paths": [], "has_else": False})
+            elif raw_head == "then" and cf_stack and cf_stack[-1]["kind"] == "if":
+                _flush_cond()
+                if cf_stack[-1]["cond_paths"] is None:
+                    cf_stack[-1]["cond_paths"] = list(paths)
+            elif raw_head == "elif" and cf_stack and cf_stack[-1]["kind"] == "if":
+                _flush_cond()
+                fr = cf_stack[-1]
+                fr["exit_paths"].extend(paths)
+                paths = list(fr["cond_paths"]) if fr["cond_paths"] is not None else list(paths)
+            elif raw_head == "else" and cf_stack and cf_stack[-1]["kind"] == "if":
+                _flush_cond()
+                fr = cf_stack[-1]
+                fr["exit_paths"].extend(paths)
+                fr["has_else"] = True
+                paths = list(fr["cond_paths"]) if fr["cond_paths"] is not None else list(paths)
+            elif raw_head == "fi":
+                _flush_cond()
+                fi_txt = f"{content}{sep}"
+                paths = [(ch + [fi_txt], o) for ch, o in paths]
+                if cf_stack and cf_stack[-1]["kind"] == "if":
+                    fr = cf_stack.pop()
+                    merged_p = [(ch + [fi_txt], o) for ch, o in fr["exit_paths"]] + paths
+                    if not fr["has_else"] and fr["cond_paths"] is not None:
+                        merged_p.extend([(ch + [fi_txt], o) for ch, o in fr["cond_paths"]])
+                    paths = _cap_paths(merged_p)
+                _append_dormant(fi_txt)
+                continue
+            elif raw_head == "case":
+                _flush_cond()
+                cf_stack.append({"kind": "case", "pre_paths": list(paths), "exit_paths": []})
+            elif raw_head == "esac":
+                _flush_cond()
+                esac_txt = f"{content}{sep}"
+                paths = [(ch + [esac_txt], o) for ch, o in paths]
+                if cf_stack and cf_stack[-1]["kind"] == "case":
+                    fr = cf_stack.pop()
+                    merged_p = (
+                        [(ch + [esac_txt], o) for ch, o in fr["pre_paths"]]
+                        + [(ch + [esac_txt], o) for ch, o in fr["exit_paths"]]
+                        + paths
+                    )
+                    paths = _cap_paths(merged_p)
+                _append_dormant(esac_txt)
+                continue
+            elif cf_stack and cf_stack[-1]["kind"] == "case" and raw_head:
+                if _find_case_arm_rparen(raw_head) >= 0 or (
+                    len(raw_toks) >= 2 and raw_toks[1] == ")" and not ASSIGN_OP_RE.match(raw_head)
+                ):
+                    _flush_cond()
+                    fr = cf_stack[-1]
+                    fr["exit_paths"].extend(paths)
+                    paths = _cap_paths(paths + list(fr["pre_paths"]))
+
+            # Loop detection (`for`/`select`/`while`/`until`, including after `then`/`elif`/`else`/`do`/`!`/`time`).
+            is_loop_opener = raw_head in ("for", "select", "while", "until")
+            if not is_loop_opener and raw_head in ("if", "then", "elif", "else", "do", "!", "time"):
+                j_l = 1
+                while j_l < len(raw_toks) and raw_toks[j_l] in ("!", "time", "-p"):
+                    j_l += 1
+                if j_l < len(raw_toks) and raw_toks[j_l] in ("for", "select", "while", "until"):
+                    is_loop_opener = True
+
+            if is_loop_opener and allow_loop_expand:
+                done_idx = _find_matching_done_idx(seq, cur_idx)
+                loop_slice = seq[cur_idx : done_idx + 1]
+                loop_specs = _collect_loop_shift_specs(loop_slice)
+                if loop_specs:
+                    done_next_op = seq[done_idx][3]
+                    done_has_more = (done_idx + 1) < n_seq
+                    done_sep = _op_sep(done_next_op, done_has_more)
+                    done_next_is_andor = done_next_op in ("&&", "||")
+                    eff_prev = pipe_prev_op if is_pipe_cont else prev_op
+                    # Strip trailing operator on `done` inside slice so we control separator cleanly.
+                    inner_slice = list(loop_slice)
+                    d_k, d_c, d_p, _d_n = inner_slice[-1]
+                    inner_slice[-1] = (d_k, d_c, d_p, None)
+                    rep_loop_txt = None
+                    if not in_cond:
+                        if done_next_is_andor:
+                            new_cp = []
+                            for ch, entry_off in paths:
+                                loop_offs, loop_ovf = _compute_loop_reachable_offsets(
+                                    {entry_off}, loop_specs, num_args, max_offsets
+                                )
+                                if loop_ovf:
+                                    overflow = True
+                                for k_off in sorted(loop_offs):
+                                    exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
+                                    iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
+                                    if rep_loop_txt is None:
+                                        rep_loop_txt = iter_txt
+                                    new_cp.append((ch + [iter_txt], frozenset({k_off}), frozenset({k_off})))
+                            cpaths = _cap_cpaths(new_cp)
+                            in_cond = True
+                        else:
+                            new_p = []
+                            for ch, entry_off in paths:
+                                loop_offs, loop_ovf = _compute_loop_reachable_offsets(
+                                    {entry_off}, loop_specs, num_args, max_offsets
+                                )
+                                if loop_ovf:
+                                    overflow = True
+                                for k_off in sorted(loop_offs):
+                                    exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
+                                    iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
+                                    if rep_loop_txt is None:
+                                        rep_loop_txt = iter_txt
+                                    new_p.append((ch + [iter_txt], k_off))
+                            paths = _cap_paths(new_p)
+                    else:
+                        new_cp = []
+                        for ch, t_o, f_o in cpaths:
+                            act = t_o if eff_prev == "&&" else (f_o if eff_prev == "||" else (t_o | f_o))
+                            if not act:
+                                fb_off = min(t_o | f_o) if (t_o | f_o) else 0
+                                exp_iter = _expand_seq(inner_slice, [([], fb_off)], allow_loop_expand=False, depth=depth + 1)
+                                iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
+                                if rep_loop_txt is None:
+                                    rep_loop_txt = iter_txt
+                                new_cp.append((ch + [iter_txt], t_o, f_o))
+                                continue
+                            loop_offs, loop_ovf = _compute_loop_reachable_offsets(
+                                act, loop_specs, num_args, max_offsets
+                            )
+                            if loop_ovf:
+                                overflow = True
+                            for k_off in sorted(loop_offs):
+                                exp_iter = _expand_seq(inner_slice, [([], k_off)], allow_loop_expand=False, depth=depth + 1)
+                                iter_txt = ("".join(exp_iter[0][0]) if exp_iter else "") + done_sep
+                                if rep_loop_txt is None:
+                                    rep_loop_txt = iter_txt
+                                if eff_prev == "&&":
+                                    nt, nf = frozenset({k_off}), frozenset(f_o | {k_off})
+                                elif eff_prev == "||":
+                                    nt, nf = frozenset(t_o | {k_off}), frozenset({k_off})
+                                else:
+                                    nt, nf = frozenset({k_off}), frozenset({k_off})
+                                new_cp.append((ch + [iter_txt], nt, nf))
+                        cpaths = _cap_cpaths(new_cp)
+                        if not done_next_is_andor and done_next_op not in ("|", "|&"):
+                            _flush_cond()
+                    _append_dormant(rep_loop_txt)
+                    idx = done_idx + 1
+                    continue
+
+            # Regular command segment expansion + per-position shift handling.
+            in_case_ctx = bool(cf_stack and cf_stack[-1]["kind"] == "case")
+            strictly_child = (not in_case_ctx) and (next_op in ("|", "|&", "&"))
+            is_last_pipe = (not in_case_ctx) and is_pipe_cont and (not strictly_child)
+            next_is_andor = next_op in ("&&", "||")
+            seg_negated = pipe_negated ^ _leading_negation_parity(raw_toks)
+            if next_op not in ("|", "|&"):
+                pipe_negated = False
+            eff_prev = pipe_prev_op if is_pipe_cont else prev_op
+
+            def _eval_cmd_at(off):
+                sub_txt = _substitute_func_pos_args(content, call_args[off:])
+                sub_rts = tokenize_rich(strip_unquoted_comment(sub_txt))
+                sp = None if strictly_child else _extract_shift_spec(sub_rts, in_case=in_case_ctx)
+                if sp is not None:
+                    step, has_fail_redir = sp
+                    t_o, f_o = _apply_shift_to_offset(off, step, has_fail_redir, num_args)
+                    if is_last_pipe:
+                        t_o = t_o | {off}
+                        f_o = f_o | {off}
+                    if seg_negated:
+                        t_o, f_o = f_o, t_o
+                else:
+                    t_o, f_o = {off}, {off}
+                return sub_txt + sep, t_o, f_o
+
+            rep_txt = None
+            if not in_cond:
+                if next_is_andor:
+                    new_cp = []
+                    for ch, off in paths:
+                        txt_v, t_v, f_v = _eval_cmd_at(off)
+                        if rep_txt is None:
+                            rep_txt = txt_v
+                        new_cp.append((ch + [txt_v], frozenset(t_v), frozenset(f_v)))
+                    cpaths = _cap_cpaths(new_cp)
+                    in_cond = True
+                else:
+                    new_p = []
+                    for ch, off in paths:
+                        txt_v, t_v, f_v = _eval_cmd_at(off)
+                        if rep_txt is None:
+                            rep_txt = txt_v
+                        for no in sorted(t_v | f_v):
+                            new_p.append((ch + [txt_v], no))
+                    paths = _cap_paths(new_p)
+            else:
+                new_cp = []
+                for ch, t_o, f_o in cpaths:
+                    act = t_o if eff_prev == "&&" else (f_o if eff_prev == "||" else (t_o | f_o))
+                    if not act:
+                        fb_off = min(t_o | f_o) if (t_o | f_o) else 0
+                        fb_txt = _substitute_func_pos_args(content, call_args[fb_off:]) + sep
+                        if rep_txt is None:
+                            rep_txt = fb_txt
+                        new_cp.append((ch + [fb_txt], t_o, f_o))
+                        continue
+                    for off in sorted(act):
+                        txt_v, t_v, f_v = _eval_cmd_at(off)
+                        if rep_txt is None:
+                            rep_txt = txt_v
+                        if eff_prev == "&&":
+                            nt, nf = frozenset(t_v), frozenset(f_o | f_v)
+                        elif eff_prev == "||":
+                            nt, nf = frozenset(t_o | t_v), frozenset(f_v)
+                        else:
+                            nt, nf = frozenset(t_v), frozenset(f_v)
+                        new_cp.append((ch + [txt_v], nt, nf))
+                cpaths = _cap_cpaths(new_cp)
+                if not next_is_andor and next_op not in ("|", "|&"):
+                    _flush_cond()
+            _append_dormant(rep_txt)
+
+        _flush_cond()
+        return paths
+
+    final_paths = _expand_seq(split_top_level(fbody), [([], 0)], allow_loop_expand=True, depth=0)
+    bodies = []
+    seen_bodies = set()
+    for ch, _off in final_paths:
+        rendered = "".join(ch).strip()
+        if rendered not in seen_bodies:
+            seen_bodies.add(rendered)
+            bodies.append(rendered)
+    return bodies, overflow
 
 
 def _clone_funcs(funcs):
@@ -3939,6 +4588,8 @@ def _exec_has_command(cmd_rts, has_heredocs=False):
     n = len(cmd_rts)
     after_ddash = False
     while i < n:
+        if _starts_with_unquoted_proc_subst(cmd_rts[i]):
+            return False
         rstep, balanced = _rich_redirection_step_checked(cmd_rts, i)
         if not balanced:
             return False
@@ -4077,7 +4728,7 @@ def _eval_command(
         cond_false_funcs = None
         in_conditional = False
 
-    def _finish_segment(seg_prev_op, seg_next_op, pre_st, pre_vr, pre_fn, fail_mode="post"):
+    def _finish_segment(seg_prev_op, seg_next_op, pre_st, pre_vr, pre_fn, fail_mode="post", explicit_true=None, explicit_false=None):
         nonlocal cond_true_states, cond_true_vars, cond_true_funcs
         nonlocal cond_false_states, cond_false_vars, cond_false_funcs, in_conditional
         nonlocal pipeline_negated
@@ -4096,22 +4747,26 @@ def _eval_command(
         eff_pre_vr = pipe_pre_vars if seg_prev_op in ("|", "|&") else pre_vr
         eff_pre_fn = pipe_pre_funcs if seg_prev_op in ("|", "|&") else pre_fn
         if seg_next_op in ("&&", "||") or in_conditional:
-            post_st = set(active_states)
-            post_vr = dict(active_vars)
-            post_fn = _clone_funcs(cur_funcs)
-            if fail_mode == "pre":
-                fail_st = set(eff_pre_st)
-                fail_vr = dict(eff_pre_vr)
-                fail_fn = _clone_funcs(eff_pre_fn)
-            elif fail_mode == "both":
-                fail_st, fail_vr, fail_fn = _merge_branches([
-                    (eff_pre_st, eff_pre_vr, eff_pre_fn),
-                    (post_st, post_vr, post_fn),
-                ])
+            if explicit_true is not None and explicit_false is not None:
+                post_st, post_vr, post_fn = explicit_true
+                fail_st, fail_vr, fail_fn = explicit_false
             else:
-                fail_st = post_st
-                fail_vr = post_vr
-                fail_fn = post_fn
+                post_st = set(active_states)
+                post_vr = dict(active_vars)
+                post_fn = _clone_funcs(cur_funcs)
+                if fail_mode == "pre":
+                    fail_st = set(eff_pre_st)
+                    fail_vr = dict(eff_pre_vr)
+                    fail_fn = _clone_funcs(eff_pre_fn)
+                elif fail_mode == "both":
+                    fail_st, fail_vr, fail_fn = _merge_branches([
+                        (eff_pre_st, eff_pre_vr, eff_pre_fn),
+                        (post_st, post_vr, post_fn),
+                    ])
+                else:
+                    fail_st = post_st
+                    fail_vr = post_vr
+                    fail_fn = post_fn
             if negated:
                 eff_true_st, eff_true_vr, eff_true_fn = fail_st, fail_vr, fail_fn
                 eff_false_st, eff_false_vr, eff_false_fn = post_st, post_vr, post_fn
@@ -4434,18 +5089,19 @@ def _eval_command(
             extras.append(f"{os.path.basename(expanded_toks[0])} {s_str}")
         return extras
 
-    def _record_func_defs(fnames, fbody, fsub, child_only, last_pipe):
+    def _record_func_defs(fnames, fbody, fsub, child_only, last_pipe, fdef_failable_redir=False):
         if child_only:
             return
+        entry = (fbody, fsub, bool(fdef_failable_redir))
         for fn in fnames:
             if last_pipe:
                 if fn in cur_funcs:
-                    defs = list(dict.fromkeys(cur_funcs[fn]["defs"] + [(fbody, fsub)]))
+                    defs = list(dict.fromkeys(cur_funcs[fn]["defs"] + [entry]))
                     cur_funcs[fn] = {"defs": defs, "maybe": True}
                 else:
-                    cur_funcs[fn] = {"defs": [(fbody, fsub)], "maybe": True}
+                    cur_funcs[fn] = {"defs": [entry], "maybe": True}
             else:
-                cur_funcs[fn] = {"defs": [(fbody, fsub)], "maybe": False}
+                cur_funcs[fn] = {"defs": [entry], "maybe": False}
 
     def _all_enclosing_loops():
         return list(outer_loops or ()) + [fr for fr in cf_stack if fr["kind"] == "loop"]
@@ -4569,7 +5225,16 @@ def _eval_command(
 
         if kind == "funcdef":
             fnames, fbody, fsub = content
-            _record_func_defs(fnames, fbody, fsub, strictly_child_shell, is_last_pipe_stage)
+            fdef_has_failable_redir = (
+                cur_idx + 1 < len(items)
+                and items[cur_idx + 1][0] == "cmd"
+                and items[cur_idx + 1][2] == "compound_redir"
+                and _compound_redir_is_failable(items[cur_idx + 1][1], merged_heredocs)
+            )
+            _record_func_defs(
+                fnames, fbody, fsub, strictly_child_shell, is_last_pipe_stage,
+                fdef_failable_redir=fdef_has_failable_redir,
+            )
             _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
 
@@ -4611,6 +5276,7 @@ def _eval_command(
                 cur_idx + 1 < len(items)
                 and items[cur_idx + 1][0] == "cmd"
                 and items[cur_idx + 1][2] == "compound_redir"
+                and _compound_redir_is_failable(items[cur_idx + 1][1], merged_heredocs)
             )
             res, group_states, group_vars, group_funcs = _eval_command(
                 content, _active_cwds_set(), policy_cache, depth + 1, inherited_wrappers, merged_heredocs, stdin_heredocs, inherited_env, seg_foreground, harness,
@@ -4852,6 +5518,7 @@ def _eval_command(
                 False,
                 strictly_child_shell,
                 is_last_pipe_stage,
+                fdef_failable_redir=bool(attached_heredocs),
             )
             _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
             continue
@@ -4868,6 +5535,7 @@ def _eval_command(
                     False,
                     strictly_child_shell,
                     is_last_pipe_stage,
+                    fdef_failable_redir=bool(attached_heredocs),
                 )
                 _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
                 continue
@@ -4877,9 +5545,14 @@ def _eval_command(
         did_func_call = False
         func_maybe = False
         func_has_in_shell = False
+        func_has_failable_redir = False
         func_post_states = set()
+        func_true_states = set()
+        func_false_states = set()
         func_written_vars = set()
         func_post_funcs_list = []
+        func_true_funcs_list = []
+        func_false_funcs_list = []
         exec_replaces_shell = False
 
         if not is_cmd_lookup and cmd_rts:
@@ -4907,15 +5580,22 @@ def _eval_command(
                 did_func_call = True
                 finfo = cur_funcs[first_raw]
                 func_maybe = bool(finfo["maybe"])
+                func_call_has_failable_redir = _segment_has_failable_redirection(rich_tokens, attached_heredocs)
 
                 # Extract & expand concrete call arguments in caller scope BEFORE applying command-scoped
                 # prefix assignments (`A=az; A=echo run "$A" ...` passes `az`, not `echo`).
+                # Standalone process substitutions (`<(...)` / `>(...)`) are single positional arguments.
                 call_args = []
                 arg_i = 1
                 while arg_i < len(cmd_rts):
                     rstep = _rich_redirection_step(cmd_rts, arg_i)
                     if rstep:
                         arg_i += rstep
+                        continue
+                    if _starts_with_unquoted_proc_subst(cmd_rts[arg_i]):
+                        end_ps, _bal_ps = _consume_proc_subst_end(cmd_rts, arg_i)
+                        call_args.append(" ".join(_rich_text(rt) for rt in cmd_rts[arg_i:end_ps]))
+                        arg_i = end_ps
                         continue
                     a_rt = cmd_rts[arg_i]
                     a_txt = _rich_text(a_rt)
@@ -4964,25 +5644,29 @@ def _eval_command(
                             shell_vars=active_vars,
                         )
 
-                if func_maybe or is_last_pipe_stage:
+                if func_maybe or is_last_pipe_stage or func_call_has_failable_redir:
+                    if func_call_has_failable_redir:
+                        func_has_failable_redir = True
+                    func_true_states |= active_states
+                    func_false_states |= active_states
                     func_post_states |= active_states
+                    func_true_funcs_list.append(cur_funcs)
+                    func_false_funcs_list.append(cur_funcs)
                     func_post_funcs_list.append(cur_funcs)
 
-                for fbody, fsub in finfo["defs"]:
-                    if fbody.strip() and call_args and POS_ARG_REF_RE.search(fbody):
-                        shift_offsets = _collect_reachable_shift_offsets(fbody, len(call_args))
-                        eval_bodies = []
-                        seen_bodies = set()
-                        for sh_off in shift_offsets:
-                            cand = _substitute_func_pos_args(fbody, call_args[sh_off:], apply_shifts=False)
-                            if cand not in seen_bodies:
-                                seen_bodies.add(cand)
-                                eval_bodies.append(cand)
-                        if len(shift_offsets) > 1:
-                            seq_cand = _substitute_func_pos_args(fbody, call_args, apply_shifts=True)
-                            if seq_cand not in seen_bodies:
-                                seen_bodies.add(seq_cand)
-                                eval_bodies.append(seq_cand)
+                for fbody, fsub, fdef_failable_redir in finfo["defs"]:
+                    if fdef_failable_redir:
+                        func_has_failable_redir = True
+                        func_true_states |= active_states
+                        func_false_states |= active_states
+                        func_post_states |= active_states
+                        func_true_funcs_list.append(cur_funcs)
+                        func_false_funcs_list.append(cur_funcs)
+                        func_post_funcs_list.append(cur_funcs)
+
+                    shift_overflow = False
+                    if fbody.strip() and POS_ARG_REF_RE.search(fbody):
+                        eval_bodies, shift_overflow = _expand_func_body_with_shifts(fbody, call_args)
                     else:
                         eval_bodies = [fbody]
 
@@ -4999,19 +5683,48 @@ def _eval_command(
                             worst = merge_decisions(worst, f_res)
                             if worst and worst[0] == "deny":
                                 return _ret(worst)
+                            f_true_st = set(f_st)
+                            f_false_st = set(f_st)
+                            f_true_fns = [f_fn] if f_st else []
+                            f_false_fns = [f_fn] if f_st else []
                             if f_returns:
-                                for _rst, rvr, _rfn in f_returns:
+                                for rtag, rst, rvr, rfn in f_returns:
                                     func_written_vars.update(rvr.keys())
-                                f_st, f_vr, f_fn = _merge_branches([(f_st, f_vr, f_fn)] + f_returns)
+                                    if rtag in ("true", "both"):
+                                        f_true_st |= rst
+                                        f_true_fns.append(rfn)
+                                    if rtag in ("false", "both"):
+                                        f_false_st |= rst
+                                        f_false_fns.append(rfn)
                         else:
-                            f_st = set(f_call_states)
+                            f_true_st = set(f_call_states)
+                            f_false_st = set(f_call_states)
                             f_vr = {}
-                            f_fn = _clone_funcs(cur_funcs)
+                            f_true_fns = [_clone_funcs(cur_funcs)]
+                            f_false_fns = [_clone_funcs(cur_funcs)]
                         if not fsub and not strictly_child_shell:
                             func_has_in_shell = True
-                            func_post_states |= f_st
+                            func_true_states |= f_true_st
+                            func_false_states |= f_false_st
+                            func_post_states |= f_true_st | f_false_st
                             func_written_vars.update(f_vr.keys())
-                            func_post_funcs_list.append(f_fn)
+                            func_true_funcs_list.extend(f_true_fns)
+                            func_false_funcs_list.extend(f_false_fns)
+                            func_post_funcs_list.extend(f_true_fns)
+                            func_post_funcs_list.extend(f_false_fns)
+                        elif fsub and not strictly_child_shell:
+                            func_true_states |= active_states
+                            func_false_states |= active_states
+                            func_post_states |= active_states
+                            func_true_funcs_list.append(cur_funcs)
+                            func_false_funcs_list.append(cur_funcs)
+                            func_post_funcs_list.append(cur_funcs)
+
+                    if shift_overflow:
+                        return _ret((
+                            "deny",
+                            "Function shift exploration limit exceeded; simplify positional argument shifting so repository guardrails can be verified.",
+                        ))
 
             # Control-transfer builtins in the current shell: `exit`, `return`, `break`, `continue`, `exec <cmd>`.
             if not did_func_call and is_bare_name and first_raw == "exit":
@@ -5019,7 +5732,7 @@ def _eval_command(
                     not strictly_child_shell
                     and not is_last_pipe_stage
                     and not prefix_assign_rts
-                    and not _segment_has_redirection(rich_tokens, attached_heredocs)
+                    and not _segment_has_failable_redirection(rich_tokens, attached_heredocs)
                     and _is_valid_exit_or_return_args(cmd_rts)
                 ):
                     active_states = set()
@@ -5028,15 +5741,22 @@ def _eval_command(
 
             if not did_func_call and is_bare_name and first_raw == "return":
                 if func_return_collector is not None and not strictly_child_shell:
+                    ret_has_failable_redir = _segment_has_failable_redirection(rich_tokens, attached_heredocs)
+                    ret_valid_args = _is_valid_exit_or_return_args(cmd_rts)
+                    ret_tag = (
+                        _classify_return_status(cmd_rts)
+                        if (not is_last_pipe_stage and not prefix_assign_rts and not ret_has_failable_redir and ret_valid_args)
+                        else "both"
+                    )
                     if active_states:
                         func_return_collector.append(
-                            (set(active_states), dict(active_vars), _clone_funcs(cur_funcs))
+                            (ret_tag, set(active_states), dict(active_vars), _clone_funcs(cur_funcs))
                         )
                     if (
                         not is_last_pipe_stage
                         and not prefix_assign_rts
-                        and not _segment_has_redirection(rich_tokens, attached_heredocs)
-                        and _is_valid_exit_or_return_args(cmd_rts)
+                        and not ret_has_failable_redir
+                        and ret_valid_args
                     ):
                         active_states = set()
                 _finish_segment(prev_op, next_op, seg_pre_states, seg_pre_vars, seg_pre_funcs, fail_mode="post")
@@ -5067,7 +5787,7 @@ def _eval_command(
                     not strictly_child_shell
                     and not is_last_pipe_stage
                     and not prefix_assign_rts
-                    and not _segment_has_redirection(rich_tokens, attached_heredocs)
+                    and not _segment_has_failable_redirection(rich_tokens, attached_heredocs)
                     and _exec_has_command(cmd_rts, has_heredocs=bool(attached_heredocs))
                 ):
                     exec_replaces_shell = True
@@ -5421,7 +6141,9 @@ def _eval_command(
                                 func_return_collector=pass_returns_eval,
                             )
                             if is_source_cmd and src_returns:
-                                p_states, p_vars, p_funcs = _merge_branches([(p_states, p_vars, p_funcs)] + src_returns)
+                                p_states, p_vars, p_funcs = _merge_branches(
+                                    [(p_states, p_vars, p_funcs)] + [(rst, rvr, rfn) for _rtag, rst, rvr, rfn in src_returns]
+                                )
                             if eval_is_dynamic:
                                 _invalidate_all_vars(p_vars)
                                 p_states = _invalidate_oldpwd_and_stack(p_states, clear_oldpwd=True, clear_stack=True)
@@ -5454,8 +6176,12 @@ def _eval_command(
             if worst and worst[0] == "deny":
                 return _ret(worst)
 
+        func_explicit_true = None
+        func_explicit_false = None
         if did_func_call and func_has_in_shell:
-            if is_last_pipe_stage or func_maybe:
+            if is_last_pipe_stage or func_maybe or func_has_failable_redir:
+                func_true_states = active_states | func_true_states
+                func_false_states = active_states | func_false_states
                 active_states = active_states | func_post_states
             else:
                 active_states = func_post_states
@@ -5463,8 +6189,14 @@ def _eval_command(
                 active_vars[k_fv] = None
             _invalidate_all_vars(active_vars)
             active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
+            norm_true_st = _invalidate_oldpwd_and_stack(func_true_states, clear_oldpwd=True, clear_stack=True)
+            norm_false_st = _invalidate_oldpwd_and_stack(func_false_states, clear_oldpwd=True, clear_stack=True)
             if func_post_funcs_list:
                 cur_funcs = _merge_funcs_list(func_post_funcs_list)
+            true_fn = _merge_funcs_list(func_true_funcs_list) if func_true_funcs_list else _clone_funcs(cur_funcs)
+            false_fn = _merge_funcs_list(func_false_funcs_list) if func_false_funcs_list else _clone_funcs(cur_funcs)
+            func_explicit_true = (norm_true_st, dict(active_vars), true_fn)
+            func_explicit_false = (norm_false_st, dict(active_vars), false_fn)
 
         if did_eval_in_shell and not strictly_child_shell and eval_out_states:
             merged_eval_vars = _merge_vars_list(eval_out_vars_list)
@@ -5477,14 +6209,20 @@ def _eval_command(
                 active_states = eval_out_states
                 active_vars = merged_eval_vars
                 cur_funcs = merged_eval_funcs
+            func_explicit_true = None
+            func_explicit_false = None
         elif did_opaque_source and not strictly_child_shell:
             _invalidate_all_vars(active_vars)
             active_states = _invalidate_oldpwd_and_stack(active_states, clear_oldpwd=True, clear_stack=True)
+            func_explicit_true = None
+            func_explicit_false = None
 
         if exec_replaces_shell:
             active_states = set()
             seg_fail_mode = "post"
-        elif did_func_call and func_has_in_shell and not func_maybe and not is_last_pipe_stage and not active_states:
+            func_explicit_true = None
+            func_explicit_false = None
+        elif did_func_call and func_has_in_shell and not func_maybe and not is_last_pipe_stage and not func_has_failable_redir and not active_states:
             seg_fail_mode = "post"
         elif did_eval_in_shell or did_opaque_source or did_func_call:
             seg_fail_mode = "both"
@@ -5498,6 +6236,8 @@ def _eval_command(
             seg_pre_vars,
             seg_pre_funcs,
             fail_mode=seg_fail_mode,
+            explicit_true=func_explicit_true,
+            explicit_false=func_explicit_false,
         )
 
     _flush_conditional()

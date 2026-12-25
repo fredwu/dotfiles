@@ -467,6 +467,68 @@ check("r3-5: deny cmd=$1; shift; \"$cmd\" \"$@\" sequential shift pattern", "den
 check("r3-5: deny while loop shift catches multi-flag prefix", "deny", mk('run() { while [ "$1" = -v ]; do shift; done; "$@"; }; run -v -v az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
 check("r3-5: allow benign wrapper with conditional shift", "allow", mk('run() { [ "$1" = -v ] && shift; "$@"; }; run -v echo hello', cwd=repo_a), INTERACTIVE_CLI)
 
+# 3f. Round 4 review regressions
+# R4-1: Standalone process substitutions are positional arguments (while redirected ones are stripped)
+check("r4-1: deny standalone <(echo hi) as $1 with guarded $2 (mix)", "deny", mk('run() { "$2"; }; run <(echo hi) mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-1: deny standalone <(echo hi) with shift + $@ (az group delete)", "deny", mk('run() { shift; "$@"; }; run <(echo hi) az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-1: deny standalone >(cat) as $1 with guarded $2", "deny", mk('run() { "$2"; }; run >(cat) mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-1: deny redirected > >(tee log) is still stripped before $1", "deny", mk('run() { "$1"; }; run > >(tee log) mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-1: deny standalone <(echo \"hi ) there\") quoted paren stays one arg", "deny", mk('run() { "$2"; }; run <(echo "hi ) there") mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-1: allow standalone <(echo hi) with benign $2", "allow", mk('run() { "$2"; }; run <(echo hi) echo ok'), INTERACTIVE_CLI)
+
+# R4-2: Per-position shift-offset tracking, k == len(args), and fail-closed shift exploration cap
+check("r4-2: allow in_dir local d=$1; shift; (cd $d && $@) into repo_b", "allow", mk(f'in_dir() {{ local d=$1; shift; (cd "$d" && "$@"); }}; in_dir {repo_b} mix test', cwd=repo_a), INTERACTIVE_CLI)
+check("r4-2: allow cd $1 && shift && $@ into repo_b", "allow", mk(f'run() {{ cd "$1" && shift && "$@"; }}; run {repo_b} mix test', cwd=repo_a), INTERACTIVE_CLI)
+check("r4-2: deny cd $1 && shift && $@ into repo_a from repo_b", "deny", mk(f'run() {{ cd "$1" && shift && "$@"; }}; run {repo_a} mix test', cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r4-2: deny fully shifted k == len(args) expands $@ to empty before marker", "deny", mk('run() { shift; "$@" mix; }; run echo'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-2: deny fully shifted k == len(args) expands $@ to empty before az group delete", "deny", mk('run() { shift; "$@" az group delete -n rg; }; run echo'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-2: deny mixed unconditional + conditional shift single arg", "deny", mk('run() { local a=$1; shift; [ "$1" = -v ] && shift; "$a" "$@"; }; run mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-2: deny mixed unconditional + conditional shift multi arg", "deny", mk('run() { local a=$1; shift; [ "$1" = -v ] && shift; "$a" "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-2: deny mixed unconditional + conditional shift with -v flag", "deny", mk('run() { local a=$1; shift; [ "$1" = -v ] && shift; "$a" "$@"; }; run az -v group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-2: deny while shift with 6 -v args fails closed on shift limit", "deny", mk('run() { while [ "$1" = -v ]; do shift; done; "$@"; }; run -v -v -v -v -v -v az group delete -n rg'), INTERACTIVE_CLI, "shift exploration limit")
+check("r4-2: deny while != -- with 8 args before -- fails closed on shift limit", "deny", mk('run() { while [ "$1" != -- ]; do shift; done; shift; "$@"; }; run a b c d e f g h -- az group delete -n rg'), INTERACTIVE_CLI, "shift exploration limit")
+check("r4-2: allow while shift benign small args within cap", "allow", mk('run() { while [ "$1" = -v ]; do shift; done; "$@"; }; run -v echo hi'), INTERACTIVE_CLI)
+check("r4-2: deny zero-arg $@ before guarded command", "deny", mk('run() { "$@" az group delete -n rg; }; run'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-2: deny while body invoking $1 before shift", "deny", mk('run() { while [ $# -gt 0 ]; do "$1"; shift; done; }; run echo mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-2: deny case arm alternation shift", "deny", mk('run() { case "$1" in -v|-q) shift ;; esac; "$@"; }; run -q az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+
+# R4-3: Failable redirections on function calls and function definitions
+check("r4-3: deny f() { exit 1; }; f </dev/null/missing; az group delete", "deny", mk("f() { exit 1; }; f </dev/null/missing; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-3: deny f() { exit 1; }; f </dev/null/missing || az group delete", "deny", mk("f() { exit 1; }; f </dev/null/missing || az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-3: deny f() { exit 1; } </dev/null/missing; f; az group delete", "deny", mk("f() { exit 1; } </dev/null/missing; f; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-3: deny f() { cd repo_b; }; f </dev/null/missing; mix test from repo_a", "deny", mk(f"f() {{ cd {repo_b}; }}; f </dev/null/missing; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-3: allow f() { cd repo_b; } >&2; f >&2; mix test from repo_a", "allow", mk(f"f() {{ cd {repo_b}; }} >&2; f >&2; mix test", cwd=repo_a), INTERACTIVE_CLI)
+
+# R4-4: Exempt harmless std-fd & literal /dev/null output redirections from failable checks
+check("r4-4: allow cd repo_b || { echo no; exit 1; } >&2; mix test", "allow", mk(f"cd {repo_b} || {{ echo no; exit 1; }} >&2; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: allow cd repo_b || exit 1 2>/dev/null; mix test", "allow", mk(f"cd {repo_b} || exit 1 2>/dev/null; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: allow cd repo_b || exec echo no >&2; mix test", "allow", mk(f"cd {repo_b} || exec echo no >&2; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: allow cd repo_b || { echo no; exit 1; } >/dev/null 2>&1; mix test", "allow", mk(f"cd {repo_b} || {{ echo no; exit 1; }} >/dev/null 2>&1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: allow cd repo_b || exit 1 &>/dev/null; mix test", "allow", mk(f"cd {repo_b} || exit 1 &>/dev/null; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: allow cd repo_b || exit 1 2>>/dev/null; mix test", "allow", mk(f"cd {repo_b} || exit 1 2>>/dev/null; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-4: deny exit 1 </dev/null/missing falls through to az group delete", "deny", mk("exit 1 </dev/null/missing; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-4: deny exit 1 </dev/null input redir stays failable", "deny", mk("exit 1 </dev/null; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-4: deny exit 1 >$f dynamic redir stays failable", "deny", mk('exit 1 >$f; az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-4: deny exec > >(tee log) 2>&1 proc subst redir stays failable", "deny", mk("exec > >(tee log) 2>&1; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+
+# R4-5: Return-status separation in func_return_collector
+check("r4-5: allow f() { cd repo_b || return 1; }; f && mix test from repo_a", "allow", mk(f"f() {{ cd {repo_b} || return 1; }}; f && mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-5: allow f() { cd repo_b || return 1; }; f || exit 1; mix test from repo_a", "allow", mk(f"f() {{ cd {repo_b} || return 1; }}; f || exit 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r4-5: deny f() { cd repo_b || return 1; }; f; mix test stays denied", "deny", mk(f"f() {{ cd {repo_b} || return 1; }}; f; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-5: deny f() { cd repo_b || return; }; f && mix test (no-arg return -> both)", "deny", mk(f"f() {{ cd {repo_b} || return; }}; f && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-5: deny f() { cd repo_b || return 0; }; f && mix test (return 0 -> true)", "deny", mk(f"f() {{ cd {repo_b} || return 0; }}; f && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-5: deny f() { cd repo_b || return 256; }; f && mix test (256 wraps to 0)", "deny", mk(f"f() {{ cd {repo_b} || return 256; }}; f && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-5: deny ! f && mix test swaps channels", "deny", mk(f"f() {{ cd {repo_b} || return 1; }}; ! f && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r4-5: allow ! f || mix test swaps channels", "allow", mk(f"f() {{ cd {repo_b} || return 1; }}; ! f || mix test", cwd=repo_a), INTERACTIVE_CLI)
+
+# R4-6: {# parameter-length is never a shell comment
+check("r4-6: deny run() { n=${#1}; \"$@\"; }; run az group delete", "deny", mk('run() { n=${#1}; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-6: deny run() { n=${#1}; \"$@\"; }; run mix", "deny", mk('run() { n=${#1}; "$@"; }; run mix'), INTERACTIVE_CLI, "[require-mise]")
+check("r4-6: deny { n=${#x}; az group delete; } brace group", "deny", mk('{ n=${#x}; az group delete -n rg; }'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-6: deny ( n=${#x}; az group delete ) subshell", "deny", mk('( n=${#x}; az group delete -n rg )'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-6: deny $(n=${#x}; az group delete) command substitution", "deny", mk('echo $(n=${#x}; az group delete -n rg)'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r4-6: allow run() { n=${#1}; \"$@\"; }; run echo ok", "allow", mk('run() { n=${#1}; "$@"; }; run echo ok'), INTERACTIVE_CLI)
+
 # 4. Data commands, heredocs, comment stripping, allowlists
 check("allow rg mention", "allow", mk("rg 'mix ecto.drop' docs/"), INTERACTIVE_CLI)
 check("allow git commit -m", "allow", mk("git commit -m 'never run mix ecto.drop'"), INTERACTIVE_CLI)
