@@ -1573,6 +1573,310 @@ PY
   finish_test "harness env reconciliation, parity, malformed fail-safe, and --links-only"
 }
 
+test_agent_telemetry_readonly_fixture() {
+  local script="$TEST_ROOT/ai/scripts/agent-telemetry.py"
+  assert_true "agent-telemetry.py should be executable" test -x "$script"
+
+  python3 - "$script" "$HOME" <<'PY'
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+script, home = sys.argv[1], sys.argv[2]
+db_path = os.path.join(home, "telemetry fixture.sqlite")
+
+conn = sqlite3.connect(db_path)
+conn.executescript(
+    """
+    CREATE TABLE projection_projects (
+      project_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      workspace_root TEXT NOT NULL,
+      scripts_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT
+    );
+    CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      default_provider TEXT NOT NULL,
+      runtime_mode TEXT NOT NULL DEFAULT 'full-access',
+      interaction_mode TEXT NOT NULL DEFAULT 'default',
+      active_provider_thread_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      archived_at TEXT,
+      deleted_at TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX orchestration_v2_projection_threads_project_updated_idx
+      ON orchestration_v2_projection_threads(project_id, updated_at);
+    CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      provider_thread_id TEXT,
+      status TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      completed_at TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE orchestration_v2_projection_turn_items (
+      turn_item_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      run_id TEXT,
+      node_id TEXT,
+      provider_thread_id TEXT,
+      provider_turn_id TEXT,
+      parent_item_id TEXT,
+      ordinal INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+    CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx
+      ON orchestration_v2_projection_turn_items(thread_id, type, status);
+    """
+)
+
+# Projects: inspiria, hourbun, unrelated 'other', plus deleted inspiria
+conn.executemany(
+    "INSERT INTO projection_projects(project_id, title, workspace_root, created_at, updated_at, deleted_at) VALUES (?,?,?,?,?,?)",
+    [
+        ("p-insp", "inspiria", "/tmp/inspiria", "2026-10-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", None),
+        ("p-hour", "hourbun", "/tmp/hourbun", "2026-10-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", None),
+        ("p-other", "other", "/tmp/other", "2026-10-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", None),
+        ("p-del", "inspiria", "/tmp/old-insp", "2026-10-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", "2026-12-01T00:00:00.000Z"),
+    ],
+)
+
+conn.executemany(
+    "INSERT INTO orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+    [
+        ("t-insp-1", "p-insp", "Insp Thread", "claudeAgent", "2026-12-01T00:00:00.000Z", "2026-12-24T12:00:00.000Z"),
+        ("t-hour-1", "p-hour", "Hour Thread", "codex", "2026-12-01T00:00:00.000Z", "2026-12-24T12:00:00.000Z"),
+        ("t-hour-old", "p-hour", "Old Thread", "codex", "2026-10-01T00:00:00.000Z", "2026-10-10T00:00:00.000Z"),
+        ("t-other-1", "p-other", "Other Thread", "antigravity", "2026-12-01T00:00:00.000Z", "2026-12-24T12:00:00.000Z"),
+    ],
+)
+
+conn.executemany(
+    "INSERT INTO orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, completed_at) VALUES (?,?,?,?,?,?,?)",
+    [
+        ("r-insp-claude", "t-insp-1", 1, "claudeAgent", "completed", "2026-12-20T10:00:00.000Z", "2026-12-20T10:10:00.000Z"),
+        ("r-insp-agy", "t-insp-1", 2, "antigravity", "completed", "2026-12-21T10:00:00.000Z", "2026-12-21T10:10:00.000Z"),
+        ("r-hour-codex", "t-hour-1", 1, "codex", "completed", "2026-12-22T10:00:00.000Z", "2026-12-22T10:10:00.000Z"),
+        ("r-hour-grok", "t-hour-1", 2, "grok", "completed", "2026-12-23T10:00:00.000Z", "2026-12-23T10:10:00.000Z"),
+        ("r-hour-old", "t-hour-old", 1, "codex", "completed", "2026-10-10T10:00:00.000Z", "2026-10-10T10:10:00.000Z"),
+        ("r-other-agy", "t-other-1", 1, "antigravity", "completed", "2026-12-22T10:00:00.000Z", "2026-12-22T10:10:00.000Z"),
+    ],
+)
+
+def make_payload(cmd, output, started, completed, exit_code=0):
+    return json.dumps(
+        {
+            "input": cmd,
+            "output": output,
+            "startedAt": started,
+            "completedAt": completed,
+            "exitCode": exit_code,
+        },
+        separators=(",", ":"),
+    )
+
+items = [
+    # inspiria / claudeAgent: pre-tool-guard denial + zsh NOMATCH + scripts/verify (120s)
+    (
+        "i-1", "t-insp-1", "r-insp-claude", 1, "command_execution", "failed", "2026-12-20T10:00:05.000Z",
+        make_payload("cd $S && mix test", "Error: PreToolUse:Bash hook error: Cannot determine target directory for `cd $S`.", "2026-12-20T10:00:00.000Z", "2026-12-20T10:00:05.000Z", None),
+    ),
+    (
+        "i-2", "t-insp-1", "r-insp-claude", 2, "command_execution", "completed", "2026-12-20T10:01:10.000Z",
+        make_payload("grep foo lib/**/*.ex", "zsh:1: no matches found: lib/**/*.ex", "2026-12-20T10:01:00.000Z", "2026-12-20T10:01:10.000Z", None),
+    ),
+    (
+        "i-3", "t-insp-1", "r-insp-claude", 3, "command_execution", "completed", "2026-12-20T10:04:00.000Z",
+        make_payload("./scripts/verify full", "All checks passed", "2026-12-20T10:02:00.000Z", "2026-12-20T10:04:00.000Z", None),
+    ),
+    # inspiria / antigravity: PG 53300 + :eaddrinuse + pw mise error + interrupted outlier (ignored wall-clock)
+    (
+        "i-4", "t-insp-1", "r-insp-agy", 4, "command_execution", "failed", "2026-12-21T10:01:00.000Z",
+        make_payload("mix test test/foo_test.exs", "** (Postgrex.Error) FATAL 53300 (too_many_connections): sorry, too many clients already", "2026-12-21T10:00:00.000Z", "2026-12-21T10:01:00.000Z", 1),
+    ),
+    (
+        "i-5", "t-insp-1", "r-insp-agy", 5, "command_execution", "completed", "2026-12-21T10:02:30.000Z",
+        make_payload("mix phx.server", "Failed to start Ranch listener: {:error, :eaddrinuse}", "2026-12-21T10:02:00.000Z", "2026-12-21T10:02:30.000Z", 1),
+    ),
+    (
+        "i-6", "t-insp-1", "r-insp-agy", 6, "command_execution", "failed", "2026-12-21T10:03:20.000Z",
+        make_payload("playwright-cli open http://localhost:4000", "mise ERROR failed to execute playwright-cli", "2026-12-21T10:03:00.000Z", "2026-12-21T10:03:20.000Z", 1),
+    ),
+    (
+        "i-7", "t-insp-1", "r-insp-agy", 7, "command_execution", "interrupted", "2026-12-21T15:00:00.000Z",
+        make_payload("mix test", "interrupted later", "2026-12-21T10:05:00.000Z", "2026-12-21T15:00:00.000Z", None),
+    ),
+    # hourbun / codex: pre-tool-guard denial + false-positive control (completed cat) + _build lock + mix credo (40s) + gh (90s)
+    (
+        "h-1", "t-hour-1", "r-hour-codex", 1, "command_execution", "failed", "2026-12-22T10:00:02.000Z",
+        make_payload("/bin/zsh -lc 'gh run watch 123'", "[hang-unbounded-watch] gh run watch has no built-in timeout", "2026-12-22T10:00:00.000Z", "2026-12-22T10:00:02.000Z", 2),
+    ),
+    (
+        "h-2", "t-hour-1", "r-hour-codex", 2, "command_execution", "completed", "2026-12-22T10:00:10.000Z",
+        make_payload("cat ai/hooks/pre-tool-guard.sh", "PreToolUse hook script source code", "2026-12-22T10:00:05.000Z", "2026-12-22T10:00:10.000Z", 0),
+    ),
+    (
+        "h-3", "t-hour-1", "r-hour-codex", 3, "command_execution", "completed", "2026-12-22T10:01:40.000Z",
+        make_payload("/bin/zsh -lc 'mix credo --strict'", "Waiting for lock on the build directory\nAll checks passed", "2026-12-22T10:01:00.000Z", "2026-12-22T10:01:40.000Z", 0),
+    ),
+    (
+        "h-4", "t-hour-1", "r-hour-codex", 4, "command_execution", "completed", "2026-12-22T10:03:30.000Z",
+        make_payload("/bin/zsh -lc 'gh run view 456'", "completed success", "2026-12-22T10:02:00.000Z", "2026-12-22T10:03:30.000Z", 0),
+    ),
+    # hourbun / grok: PG pool timeout + mix dialyzer (50s) + mix sobelow (15s)
+    (
+        "h-5", "t-hour-1", "r-hour-grok", 5, "command_execution", "failed", "2026-12-23T10:00:50.000Z",
+        make_payload("mix dialyzer", "DBConnection.ConnectionError: connection not available and request was dropped from queue", "2026-12-23T10:00:00.000Z", "2026-12-23T10:00:50.000Z", 1),
+    ),
+    (
+        "h-6", "t-hour-1", "r-hour-grok", 6, "command_execution", "completed", "2026-12-23T10:01:15.000Z",
+        make_payload("mix sobelow --config", "No findings", "2026-12-23T10:01:00.000Z", "2026-12-23T10:01:15.000Z", 0),
+    ),
+    # Non-command item (must be ignored), old window item (must be excluded), other project item (must be excluded)
+    (
+        "h-noncmd", "t-hour-1", "r-hour-grok", 7, "assistant_message", "completed", "2026-12-23T10:02:00.000Z",
+        make_payload("mix test", "no matches found: ignored", "2026-12-23T10:01:50.000Z", "2026-12-23T10:02:00.000Z", 0),
+    ),
+    (
+        "h-old", "t-hour-old", "r-hour-old", 1, "command_execution", "failed", "2026-10-10T10:00:10.000Z",
+        make_payload("mix test", "zsh:1: no matches found: old", "2026-10-10T10:00:00.000Z", "2026-10-10T10:00:10.000Z", 1),
+    ),
+    (
+        "o-1", "t-other-1", "r-other-agy", 1, "command_execution", "failed", "2026-12-22T10:00:10.000Z",
+        make_payload("mix test", "zsh:1: no matches found: other", "2026-12-22T10:00:00.000Z", "2026-12-22T10:00:10.000Z", 1),
+    ),
+]
+conn.executemany(
+    "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json) VALUES (?,?,?,?,?,?,?,?)",
+    items,
+)
+conn.commit()
+conn.close()
+
+def stat_sig(path):
+    st = os.stat(path)
+    return (st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+before_stat = stat_sig(db_path)
+before_files = sorted(os.listdir(home))
+
+now_ts = "2026-12-25T12:00:00.000Z"
+res_json = subprocess.run(
+    [script, "--db", db_path, "--days", "30", "--now", now_ts, "--json"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+res_text = subprocess.run(
+    [script, "--db", db_path, "--days", "30", "--now", now_ts],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+
+after_stat = stat_sig(db_path)
+after_files = sorted(os.listdir(home))
+assert before_stat == after_stat, f"DB stat mutated: before={before_stat} after={after_stat}"
+assert before_files == after_files, f"Unexpected sidecar files created: before={before_files} after={after_files}"
+
+data = json.loads(res_json.stdout)
+assert data["projects_matched"] == ["hourbun", "inspiria"], data["projects_matched"]
+assert "~/.claude/projects/" in data["scope_note"], data["scope_note"]
+
+# Exact grand totals: 4 runs, 13 commands (7 inspiria + 6 hourbun)
+assert data["totals"] == {
+    "runs": 4,
+    "commands": 13,
+    "wall_clock_seconds": 447.0,
+    "failures": {
+        "pre_tool_guard": 2,
+        "zsh_nomatch": 1,
+        "postgres_pool": 2,
+        "eaddrinuse": 1,
+        "build_lock": 1,
+        "playwright_mise": 1,
+    },
+}, data["totals"]
+
+# Exact per-project totals
+assert data["by_project"]["inspiria"] == {
+    "runs": 2,
+    "commands": 7,
+    "wall_clock_seconds": 245.0,
+    "failures": {
+        "pre_tool_guard": 1,
+        "zsh_nomatch": 1,
+        "postgres_pool": 1,
+        "eaddrinuse": 1,
+        "build_lock": 0,
+        "playwright_mise": 1,
+    },
+}, data["by_project"]["inspiria"]
+
+assert data["by_project"]["hourbun"] == {
+    "runs": 2,
+    "commands": 6,
+    "wall_clock_seconds": 202.0,
+    "failures": {
+        "pre_tool_guard": 1,
+        "zsh_nomatch": 0,
+        "postgres_pool": 1,
+        "eaddrinuse": 0,
+        "build_lock": 1,
+        "playwright_mise": 0,
+    },
+}, data["by_project"]["hourbun"]
+
+# All 4 providers accounted for deterministically
+assert sorted(data["by_provider"].keys()) == ["antigravity", "claudeAgent", "codex", "grok"], data["by_provider"]
+assert data["by_provider"]["claudeAgent"]["failures"]["pre_tool_guard"] == 1
+assert data["by_provider"]["codex"]["failures"]["pre_tool_guard"] == 1
+assert data["by_provider"]["codex"]["failures"]["build_lock"] == 1
+assert data["by_provider"]["antigravity"]["failures"]["eaddrinuse"] == 1
+assert data["by_provider"]["antigravity"]["failures"]["playwright_mise"] == 1
+assert data["by_provider"]["grok"]["failures"]["postgres_pool"] == 1
+
+# Exact top wall-clock command categories ordering and totals
+assert data["top_command_categories"] == [
+    {"category": "scripts/verify", "count": 1, "wall_clock_seconds": 120.0},
+    {"category": "gh", "count": 2, "wall_clock_seconds": 92.0},
+    {"category": "mix test", "count": 3, "wall_clock_seconds": 65.0},
+    {"category": "mix dialyzer", "count": 1, "wall_clock_seconds": 50.0},
+    {"category": "mix credo", "count": 1, "wall_clock_seconds": 40.0},
+    {"category": "mix sobelow", "count": 1, "wall_clock_seconds": 15.0},
+], data["top_command_categories"]
+
+# Text output checks
+assert "Scope note: SQLite-only scan excludes disjoint standalone/subagent ~/.claude/projects/ JSONLs" in res_text.stdout
+assert "=== Top Wall-Clock Command Categories ===" in res_text.stdout
+assert "grok" in res_text.stdout
+
+# Missing DB fails cleanly with non-zero exit code
+missing = subprocess.run(
+    [script, "--db", os.path.join(home, "does-not-exist.sqlite")],
+    capture_output=True,
+    text=True,
+)
+assert missing.returncode != 0 and "not found" in missing.stderr.lower(), (missing.returncode, missing.stderr)
+PY
+  finish_test "agent-telemetry CLI reports exact fixture counts with zero SQLite mutation"
+}
+
 # All native CLI checks use a disposable home and explicit config/state roots.
 new_home
 require_command skillshare
@@ -1610,6 +1914,7 @@ new_home; test_login_shell_reconciliation
 new_home; test_agent_zsh_env_and_startup_safety
 new_home; test_timeout_kill_grace_terminates_descendants
 new_home; test_harness_env_reconciliation_and_links_only
+new_home; test_agent_telemetry_readonly_fixture
 
 printf '1..%d\n' "$TESTS_RUN"
 
