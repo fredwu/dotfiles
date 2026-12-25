@@ -383,7 +383,8 @@ check("r2-3: deny leading ! swaps conditional channels (! cd repo_a || mix test)
 check("r2-3: deny leading ! on brace group swaps channels", "deny", mk(f"! {{ cd {repo_a}; }} || mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
 check("r2-3: deny leading ! on cd repo_b && mix test from repo_a", "deny", mk(f"! cd {repo_b} && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
 check("r2-3: allow cd repo_b || exit 1; mix test from repo_a", "allow", mk(f"cd {repo_b} || exit 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
-check("r2-3: allow cd repo_b || return 1; mix test from repo_a", "allow", mk(f"cd {repo_b} || return 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r2-3: deny top-level cd repo_b || return 1; mix test from repo_a (bash falls through)", "deny", mk(f"cd {repo_b} || return 1; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r2-3: allow func-local cd repo_b || return 1; mix test from repo_a", "allow", mk(f"f() {{ cd {repo_b} || return 1; mix test; }}; f", cwd=repo_a), INTERACTIVE_CLI)
 check("r2-3: allow cd repo_b || { echo no; exit 1; }; mix test from repo_a", "allow", mk(f"cd {repo_b} || {{ echo no; exit 1; }}; mix test", cwd=repo_a), INTERACTIVE_CLI)
 check("r2-3: allow cd repo_b || exec echo fail; mix test from repo_a", "allow", mk(f"cd {repo_b} || exec echo fail; mix test", cwd=repo_a), INTERACTIVE_CLI)
 check("r2-3: deny cd repo_b || exec >/dev/null; mix test (redir-only exec falls through)", "deny", mk(f"cd {repo_b} || exec >/dev/null; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
@@ -413,6 +414,58 @@ check("r2-6: deny read -t 5 invalidates implicit REPLY", "deny", mk('REPLY=/tmp;
 # R2-7: Preceding temporary HOME=<guarded> S=~ in prefix assignments
 check("r2-7: deny HOME=<repo_a> S=~ bash -c fails closed", "deny", mk(f'HOME="{repo_a}" S=~ bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env)
 check("r2-7: deny HOME=<repo_a> S=~/sub bash -c fails closed", "deny", mk(f'HOME="{repo_a}" S=~/sub bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env)
+
+# 3e. Round 3 review soundness regressions ("Never Discard Reachable Execution State")
+# R3-1: return inside vs outside functions
+check("r3-1: deny func with return 0 still returns to caller (f; az group delete)", "deny", mk("f() { echo hi; return 0; }; f; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func with return 1 still reaches || branch (f || az group delete)", "deny", mk("f() { return 1; }; f || az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func with return in if condition reaches then branch", "deny", mk("f() { return 0; }; if f; then az group delete -n rg; fi"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func with return 1 in if condition reaches then branch", "deny", mk("f() { return 1; }; if f; then az group delete -n rg; fi"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func cd <repo_a> + return propagates repo_a to caller", "deny", mk(f"f() {{ cd {repo_a}; return; }}; cd {repo_b}; f; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r3-1: deny func brace-group cd <repo_a> + return propagates repo_a to caller", "deny", mk(f"f() {{ {{ cd {repo_a}; return; }}; cd {repo_b}; }}; cd {repo_b}; f; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("r3-1: deny func cd repo_b || return 1 still propagates repo_a to caller after f", "deny", mk(f"f() {{ cd {repo_b} || return 1; }}; f; mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("r3-1: allow func cd repo_b || { echo no; return 1; }; mix test inside f", "allow", mk(f"f() {{ cd {repo_b} || {{ echo no; return 1; }}; mix test; }}; f", cwd=repo_a), INTERACTIVE_CLI)
+check("r3-1: deny top-level return 0 2>/dev/null falls through to az group delete", "deny", mk("return 0 2>/dev/null; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny bash -c top-level return falls through to az group delete", "deny", mk("bash -c 'return; az group delete -n rg'"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func return with failing redir falls through inside func", "deny", mk("f() { return 0 </dev/null/missing; az group delete -n rg; }; f"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny func return with extra arg falls through inside func", "deny", mk("f() { return 1 2; az group delete -n rg; }; f"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-1: deny nested func return only returns from inner func", "deny", mk("f() { g() { return 0; }; g; az group delete -n rg; }; f"), INTERACTIVE_CLI, "[no-az-delete]")
+
+# R3-2: exit with redirections or invalid/extra args
+check("r3-2: deny exit 1 </dev/null/missing falls through to az group delete", "deny", mk("exit 1 </dev/null/missing; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: deny leading redir </dev/null/missing exit 1 falls through", "deny", mk("</dev/null/missing exit 1; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: deny exit 1 2 (extra arg) falls through to az group delete", "deny", mk("exit 1 2; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: deny exit foo (non-integer) falls through to az group delete", "deny", mk("exit foo; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: deny exit with heredoc falls through to az group delete", "deny", mk("exit 1 <<EOF\nhi\nEOF\naz group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: deny brace-group exit with failing group redir falls through", "deny", mk("{ exit 1; } </dev/null/missing; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-2: allow cd repo_b || exit 1; mix test from repo_a", "allow", mk(f"cd {repo_b} || exit 1; mix test", cwd=repo_a), INTERACTIVE_CLI)
+check("r3-2: allow cd repo_b || { echo no; exit 1; }; mix test from repo_a", "allow", mk(f"cd {repo_b} || {{ echo no; exit 1; }}; mix test", cwd=repo_a), INTERACTIVE_CLI)
+
+# R3-3: exec with process substitutions, heredocs, or redirections
+check("r3-3: deny exec > >(tee log) 2>&1 falls through to az group delete", "deny", mk("exec > >(tee log) 2>&1; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-3: deny exec 3<<EOF heredoc falls through to az group delete", "deny", mk("exec 3<<EOF\nhi\nEOF\naz group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-3: deny exec < <(echo hi) falls through to az group delete", "deny", mk("exec < <(echo hi); az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-3: deny exec cmd with failing redir falls through to az group delete", "deny", mk("exec echo ok </dev/null/missing; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-3: deny leading redir before exec cmd falls through to az group delete", "deny", mk("</dev/null/missing exec echo ok; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-3: deny exec with expandable empty var falls through to az group delete", "deny", mk("EMPTY=''; exec $EMPTY; az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+
+# R3-4: Function argument expansion in caller scope before prefix assignments
+check("r3-4: deny prefix assign A=echo does not override caller A=az in func args", "deny", mk('run() { "$@"; }; A=az; A=echo run "$A" group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-4: deny prefix assign S=/tmp does not override caller S=<repo_a> in func args", "deny", mk(f'f() {{ cd "$1"; }}; S="{repo_a}"; S=/tmp f "$S"; mix test', cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+
+# R3-5: Conservative shift + # comments in _substitute_func_pos_args
+check("r3-5: deny apostrophe in # comment before $@ does not disable substitution", "deny", mk("run() {\n  # it's a wrapper\n  \"$@\"\n}\nrun az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny false && shift does not discard leading arg", "deny", mk('run() { false && shift; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny [ \"$1\" = -v ] && shift without -v does not discard arg", "deny", mk('run() { [ "$1" = -v ] && shift; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny [ \"$1\" = -v ] && shift with -v still shifts and catches arg", "deny", mk('run() { [ "$1" = -v ] && shift; "$@"; }; run -v az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny if [ \"$1\" = -v ]; then shift; fi without -v", "deny", mk('run() { if [ "$1" = -v ]; then shift; fi; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny if [ \"$1\" = -v ]; then shift; fi with -v", "deny", mk('run() { if [ "$1" = -v ]; then shift; fi; "$@"; }; run -v az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny echo shift does not discard leading arg", "deny", mk('run() { echo shift; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny subshell ( shift ) does not discard leading arg", "deny", mk('run() { ( shift ); "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny out-of-range shift 9 does not discard args", "deny", mk('run() { shift 9; "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny cmd=$1; shift; \"$cmd\" \"$@\" sequential shift pattern", "deny", mk('run() { cmd=$1; shift; "$cmd" "$@"; }; run az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: deny while loop shift catches multi-flag prefix", "deny", mk('run() { while [ "$1" = -v ]; do shift; done; "$@"; }; run -v -v az group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("r3-5: allow benign wrapper with conditional shift", "allow", mk('run() { [ "$1" = -v ] && shift; "$@"; }; run -v echo hello', cwd=repo_a), INTERACTIVE_CLI)
 
 # 4. Data commands, heredocs, comment stripping, allowlists
 check("allow rg mention", "allow", mk("rg 'mix ecto.drop' docs/"), INTERACTIVE_CLI)
