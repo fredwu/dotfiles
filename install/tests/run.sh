@@ -1738,18 +1738,53 @@ items = [
         "h-4", "t-hour-1", "r-hour-codex", 4, "command_execution", "completed", "2026-12-22T10:03:30.000Z",
         make_payload("/bin/zsh -lc 'gh run view 456'", "completed success", "2026-12-22T10:02:00.000Z", "2026-12-22T10:03:30.000Z", 0),
     ),
-    # hourbun / grok: PG pool timeout + mix dialyzer (50s) + mix sobelow (15s)
+    # hourbun / grok: PG pool timeout + pool_size/timeout pre-filter alignment + mix dialyzer (50s) + mix sobelow (15s)
     (
         "h-5", "t-hour-1", "r-hour-grok", 5, "command_execution", "failed", "2026-12-23T10:00:50.000Z",
         make_payload("mix dialyzer", "DBConnection.ConnectionError: connection not available and request was dropped from queue", "2026-12-23T10:00:00.000Z", "2026-12-23T10:00:50.000Z", 1),
     ),
     (
-        "h-6", "t-hour-1", "r-hour-grok", 6, "command_execution", "completed", "2026-12-23T10:01:15.000Z",
+        "h-5b", "t-hour-1", "r-hour-grok", 6, "command_execution", "failed", "2026-12-23T10:01:00.000Z",
+        make_payload("mix test test/pool_test.exs", "** (DBConnection.ConnectionError) client timed out; increase :pool_size or :timeout", "2026-12-23T10:00:55.000Z", "2026-12-23T10:01:00.000Z", 1),
+    ),
+    (
+        "h-6", "t-hour-1", "r-hour-grok", 7, "command_execution", "completed", "2026-12-23T10:01:15.000Z",
         make_payload("mix sobelow --config", "No findings", "2026-12-23T10:01:00.000Z", "2026-12-23T10:01:15.000Z", 0),
+    ),
+    # Source-inspection false-positive controls: `cat ai/scripts/agent-telemetry.py` and `rg` containing all 6 signatures in code MUST contribute 0
+    (
+        "h-7", "t-hour-1", "r-hour-codex", 8, "command_execution", "completed", "2026-12-22T10:03:40.000Z",
+        make_payload(
+            "cat ai/scripts/agent-telemetry.py",
+            "\n".join([
+                'if "pretooluse:bash hook error" in out_lower:',
+                '    # [hang-unbounded-watch]',
+                'if "no matches found:" in out_lower:',
+                '    # zsh:1: no matches found: example',
+                'RE_PG_POOL = re.compile(r"connection not available|checkout timeout|too many clients|pool_size.*timeout")',
+                '# FATAL 53300 Postgrex.Error',
+                'if "eaddrinuse" in out_lower:',
+                'if "waiting for lock on the build directory" in out_lower:',
+                '    b"mise ERROR" in payload  # playwright',
+            ]),
+            "2026-12-22T10:03:35.000Z",
+            "2026-12-22T10:03:40.000Z",
+            0,
+        ),
+    ),
+    (
+        "h-8", "t-hour-1", "r-hour-codex", 9, "command_execution", "completed", "2026-12-22T10:03:45.000Z",
+        make_payload(
+            '/bin/zsh -lc \'rg "too many clients" ai/scripts/agent-telemetry.py\'',
+            'ai/scripts/agent-telemetry.py:60:    r"connection not available|checkout timeout|too many clients|pool_size.*timeout"',
+            "2026-12-22T10:03:42.000Z",
+            "2026-12-22T10:03:45.000Z",
+            0,
+        ),
     ),
     # Non-command item (must be ignored), old window item (must be excluded), other project item (must be excluded)
     (
-        "h-noncmd", "t-hour-1", "r-hour-grok", 7, "assistant_message", "completed", "2026-12-23T10:02:00.000Z",
+        "h-noncmd", "t-hour-1", "r-hour-grok", 10, "assistant_message", "completed", "2026-12-23T10:02:00.000Z",
         make_payload("mix test", "no matches found: ignored", "2026-12-23T10:01:50.000Z", "2026-12-23T10:02:00.000Z", 0),
     ),
     (
@@ -1798,15 +1833,15 @@ data = json.loads(res_json.stdout)
 assert data["projects_matched"] == ["hourbun", "inspiria"], data["projects_matched"]
 assert "~/.claude/projects/" in data["scope_note"], data["scope_note"]
 
-# Exact grand totals: 4 runs, 13 commands (7 inspiria + 6 hourbun)
+# Exact grand totals: 4 runs, 16 commands (7 inspiria + 9 hourbun)
 assert data["totals"] == {
     "runs": 4,
-    "commands": 13,
-    "wall_clock_seconds": 447.0,
+    "commands": 16,
+    "wall_clock_seconds": 460.0,
     "failures": {
         "pre_tool_guard": 2,
         "zsh_nomatch": 1,
-        "postgres_pool": 2,
+        "postgres_pool": 3,
         "eaddrinuse": 1,
         "build_lock": 1,
         "playwright_mise": 1,
@@ -1830,12 +1865,12 @@ assert data["by_project"]["inspiria"] == {
 
 assert data["by_project"]["hourbun"] == {
     "runs": 2,
-    "commands": 6,
-    "wall_clock_seconds": 202.0,
+    "commands": 9,
+    "wall_clock_seconds": 215.0,
     "failures": {
         "pre_tool_guard": 1,
         "zsh_nomatch": 0,
-        "postgres_pool": 1,
+        "postgres_pool": 2,
         "eaddrinuse": 0,
         "build_lock": 1,
         "playwright_mise": 0,
@@ -1845,17 +1880,23 @@ assert data["by_project"]["hourbun"] == {
 # All 4 providers accounted for deterministically
 assert sorted(data["by_provider"].keys()) == ["antigravity", "claudeAgent", "codex", "grok"], data["by_provider"]
 assert data["by_provider"]["claudeAgent"]["failures"]["pre_tool_guard"] == 1
-assert data["by_provider"]["codex"]["failures"]["pre_tool_guard"] == 1
-assert data["by_provider"]["codex"]["failures"]["build_lock"] == 1
+assert data["by_provider"]["codex"]["failures"] == {
+    "pre_tool_guard": 1,
+    "zsh_nomatch": 0,
+    "postgres_pool": 0,
+    "eaddrinuse": 0,
+    "build_lock": 1,
+    "playwright_mise": 0,
+}, data["by_provider"]["codex"]["failures"]
 assert data["by_provider"]["antigravity"]["failures"]["eaddrinuse"] == 1
 assert data["by_provider"]["antigravity"]["failures"]["playwright_mise"] == 1
-assert data["by_provider"]["grok"]["failures"]["postgres_pool"] == 1
+assert data["by_provider"]["grok"]["failures"]["postgres_pool"] == 2
 
 # Exact top wall-clock command categories ordering and totals
 assert data["top_command_categories"] == [
     {"category": "scripts/verify", "count": 1, "wall_clock_seconds": 120.0},
     {"category": "gh", "count": 2, "wall_clock_seconds": 92.0},
-    {"category": "mix test", "count": 3, "wall_clock_seconds": 65.0},
+    {"category": "mix test", "count": 4, "wall_clock_seconds": 70.0},
     {"category": "mix dialyzer", "count": 1, "wall_clock_seconds": 50.0},
     {"category": "mix credo", "count": 1, "wall_clock_seconds": 40.0},
     {"category": "mix sobelow", "count": 1, "wall_clock_seconds": 15.0},

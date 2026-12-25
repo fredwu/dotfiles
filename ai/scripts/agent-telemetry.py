@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -57,11 +58,179 @@ RE_MIX_SOBELOW = re.compile(r"\bmix\s+sobelow\b")
 RE_MIX_TEST = re.compile(r"\bmix\s+test\b")
 RE_GH = re.compile(r"(?:^|[\s;&|('\"])gh(?:\s|$)")
 
-RE_GUARD_TAG = re.compile(r"\[(?:hang|ask|require|deny|block)-[a-z0-9-]+\]", re.IGNORECASE)
-RE_PG_POOL = re.compile(
-    r"connection not available|checkout timeout|too many clients|pool_size.*timeout",
+ANSI_PREFIX = r"(?:\x1b\[[0-9;]*m)*"
+RE_PRE_TOOL_HOOK = re.compile(
+    rf"(?m)^\s*{ANSI_PREFIX}(?:Error:\s*)?(?:PreToolUse(?::[A-Za-z0-9_-]+)?\s+hook(?:\s+error)?|BeforeTool(?::[A-Za-z0-9_-]+)?\s+hook\s+error)\b",
     re.IGNORECASE,
 )
+RE_GUARD_LINE = re.compile(
+    rf"(?m)^\s*{ANSI_PREFIX}(?:Error:\s*)?(?:Cannot determine target directory for\b|BLOCKED:\s*pattern kill|Blocked by (?:guardrail|pre-tool-guard)|\[(?:hang|ask|require|deny|block)-[a-z0-9-]+\])",
+    re.IGNORECASE,
+)
+RE_ZSH_NOMATCH = re.compile(
+    rf"(?m)^\s*{ANSI_PREFIX}(?:[^\s'\"`#:]*zsh(?::\d+)?|\(eval\)(?::\d+)?):\s*(?:\d+:\s*)?no matches found:",
+    re.IGNORECASE,
+)
+RE_PG_POOL = re.compile(
+    r"(?:connection not available|checkout timeout|too many clients|pool_size[^\n]*timeout)",
+    re.IGNORECASE,
+)
+RE_PG_53300 = re.compile(r"\b53300\b")
+RE_BUILD_LOCK = re.compile(
+    rf"(?m)^\s*{ANSI_PREFIX}Waiting for lock on the build directory\b",
+    re.IGNORECASE,
+)
+RE_MISE_ERROR = re.compile(
+    rf"(?m)^\s*{ANSI_PREFIX}(?:Error:\s*)?mise\s+ERROR\b",
+    re.IGNORECASE,
+)
+
+SOURCE_INSPECT_SIMPLE_CMDS = frozenset(
+    {
+        "cat",
+        "head",
+        "bat",
+        "less",
+        "more",
+        "nl",
+        "rg",
+        "grep",
+        "egrep",
+        "fgrep",
+        "ag",
+        "ack",
+        "wc",
+        "cut",
+        "sort",
+        "uniq",
+        "tr",
+        "diff",
+        "comm",
+        "column",
+        "fold",
+        "rev",
+        "strings",
+        "file",
+        "stat",
+        "ls",
+    }
+)
+SOURCE_INSPECT_GIT_SUBCMDS = frozenset(
+    {
+        "diff",
+        "show",
+        "log",
+        "grep",
+        "blame",
+        "status",
+        "ls-files",
+        "rev-parse",
+        "branch",
+        "tag",
+    }
+)
+RE_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+RE_SHELL_SPLIT = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
+
+
+def _unwrap_shell_cmd_input(cmd_input: str) -> str:
+    """Unwrap common runner shells like `/bin/zsh -lc '...'` or `bash -c '...'`."""
+    s = cmd_input.strip()
+    if not s:
+        return ""
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        return s
+    if not toks:
+        return s
+    base = os.path.basename(toks[0])
+    if base in ("sh", "bash", "zsh"):
+        i = 1
+        while i < len(toks):
+            t = toks[i]
+            if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+                if i + 1 < len(toks):
+                    return toks[i + 1].strip()
+                break
+            if t in ("-o", "+o", "-O", "+O"):
+                i += 2
+                continue
+            if t.startswith("-") or t.startswith("+"):
+                i += 1
+                continue
+            break
+    return s
+
+
+def _is_source_inspect_segment(seg: str) -> bool:
+    s = seg.strip()
+    if not s:
+        return True
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        toks = s.split()
+    idx = 0
+    while idx < len(toks) and RE_ENV_ASSIGN.match(toks[idx]):
+        idx += 1
+    if idx >= len(toks):
+        return True
+    base = os.path.basename(toks[idx])
+    args = toks[idx + 1 :]
+    if base == "cd":
+        return True
+    if base in SOURCE_INSPECT_SIMPLE_CMDS:
+        return True
+    if base == "tail":
+        for a in args:
+            if a == "--":
+                break
+            if a == "--follow" or (a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "F" in a[1:])):
+                return False
+        return True
+    if base == "sed":
+        for a in args:
+            if a == "--":
+                break
+            if a == "--in-place" or a.startswith("--in-place=") or (a.startswith("-") and not a.startswith("--") and "i" in a[1:]):
+                return False
+        return True
+    if base == "awk":
+        return "system(" not in s
+    if base == "find":
+        return not any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete") for a in args)
+    if base == "git":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            return a in SOURCE_INSPECT_GIT_SUBCMDS
+        return False
+    return False
+
+
+def is_source_inspection_command(cmd_input: str) -> bool:
+    """Return True if `cmd_input` consists solely of read-only file/source/git inspection commands."""
+    inner = _unwrap_shell_cmd_input(cmd_input)
+    if not inner:
+        return False
+    segments = [seg for seg in RE_SHELL_SPLIT.split(inner) if seg.strip()]
+    if not segments:
+        return False
+    saw_non_cd = False
+    for seg in segments:
+        if not _is_source_inspect_segment(seg):
+            return False
+        head = seg.strip().split(None, 1)[0]
+        if os.path.basename(head) != "cd":
+            saw_non_cd = True
+    return saw_non_cd
 
 
 def parse_iso_utc(raw: str) -> datetime:
@@ -129,87 +298,102 @@ def classify_failures(
         return []
     out_lower = output.lower()
     is_failed = status == "failed" or (isinstance(exit_code, int) and exit_code != 0)
+    explicit_success = status == "completed" and exit_code == 0
+    source_inspect = is_source_inspection_command(cmd_input)
     hits: list[str] = []
 
     is_guard = False
-    if "pretooluse:bash hook error" in out_lower or "pretooluse hook" in out_lower:
-        is_guard = True
-    elif "beforetool" in out_lower and "hook error" in out_lower:
-        is_guard = True
-    elif is_failed and (
-        "cannot determine target directory for" in out_lower
-        or "blocked: pattern kill" in out_lower
-        or "blocked by guardrail" in out_lower
-        or "blocked by pre-tool-guard" in out_lower
-        or "pre-tool-guard" in out_lower
-        or RE_GUARD_TAG.search(output) is not None
-    ):
-        is_guard = True
+    if not explicit_success:
+        if RE_PRE_TOOL_HOOK.search(output) is not None:
+            is_guard = True
+        elif is_failed and (
+            RE_GUARD_LINE.search(output) is not None
+            or (not source_inspect and "pre-tool-guard" in out_lower)
+        ):
+            is_guard = True
     if is_guard:
         hits.append("pre_tool_guard")
 
-    if "no matches found:" in out_lower:
+    if not (source_inspect and explicit_success) and RE_ZSH_NOMATCH.search(output) is not None:
         hits.append("zsh_nomatch")
 
-    if (
-        RE_PG_POOL.search(output) is not None
-        or (
-            "53300" in output
-            and (
-                is_failed
-                or "postgrex" in out_lower
-                or "fatal" in out_lower
-                or "error" in out_lower
-                or "sqlstate" in out_lower
+    if not source_inspect:
+        if (
+            RE_PG_POOL.search(output) is not None
+            or (
+                RE_PG_53300.search(output) is not None
+                and (
+                    is_failed
+                    or "postgrex" in out_lower
+                    or "fatal" in out_lower
+                    or "error" in out_lower
+                    or "sqlstate" in out_lower
+                )
             )
-        )
-    ):
-        hits.append("postgres_pool")
+        ):
+            hits.append("postgres_pool")
 
-    if "eaddrinuse" in out_lower:
-        hits.append("eaddrinuse")
+        if "eaddrinuse" in out_lower:
+            hits.append("eaddrinuse")
 
-    if "waiting for lock on the build directory" in out_lower:
-        hits.append("build_lock")
+        if RE_BUILD_LOCK.search(output) is not None:
+            hits.append("build_lock")
 
-    if "mise error" in out_lower and (
-        "playwright" in out_lower or "playwright" in cmd_input.lower()
-    ):
-        hits.append("playwright_mise")
+        if RE_MISE_ERROR.search(output) is not None and (
+            "playwright" in out_lower or "playwright" in cmd_input.lower()
+        ):
+            hits.append("playwright_mise")
 
     return hits
 
 
+def _payload_exit_kind(status: bytes, payload: bytes) -> str:
+    """Return 'failed', 'success', or 'unknown' without JSON-parsing the full payload."""
+    if status == b"failed":
+        return "failed"
+    idx = payload.rfind(b'"exitCode":')
+    if idx < 0:
+        return "unknown"
+    rest = payload[idx + 11 : idx + 20].lstrip()
+    if rest.startswith(b"0") and (len(rest) == 1 or rest[1:2] in (b",", b"}", b" ", b"\n")):
+        return "success" if status == b"completed" else "unknown"
+    if rest.startswith(b"null"):
+        return "unknown"
+    return "failed"
+
+
 def has_failure_candidate(status: bytes, payload: bytes) -> bool:
+    """Fast bytes pre-filter aligned 1:1 with every failure pattern in `classify_failures`."""
     if (
         b"no matches found:" in payload
         or b"53300" in payload
-        or b"too many clients" in payload
-        or b"connection not available" in payload
-        or b"checkout timeout" in payload
+        or b"oo many clients" in payload
+        or b"onnection not available" in payload
+        or b"heckout timeout" in payload
+        or b"pool_size" in payload
         or b"eaddrinuse" in payload
         or b"EADDRINUSE" in payload
         or b"aiting for lock on the build directory" in payload
         or b"mise ERROR" in payload
+        or b"mise error" in payload
     ):
         return True
-    tail = payload[-64:]
-    maybe_failed = status == b"failed" or (
-        b'"exitCode":' in tail
-        and b'"exitCode":0' not in tail
-        and b'"exitCode":null' not in tail
-    )
-    if maybe_failed and (
-        b"PreToolUse" in payload
-        or b"BeforeTool" in payload
-        or b"Cannot determine target directory" in payload
+    ec_kind = _payload_exit_kind(status, payload)
+    if ec_kind == "success":
+        return False
+    if b"PreToolUse" in payload or b"BeforeTool" in payload:
+        return True
+    if ec_kind == "failed" and (
+        b"annot determine target directory" in payload
         or b"BLOCKED:" in payload
-        or b"Blocked by" in payload
+        or b"blocked:" in payload
+        or b"locked by " in payload
         or b"pre-tool-guard" in payload
         or b"[hang-" in payload
         or b"[ask-" in payload
         or b"[require-" in payload
-        or b"mise error" in payload
+        or b"[deny-" in payload
+        or b"[block-" in payload
     ):
         return True
     return False

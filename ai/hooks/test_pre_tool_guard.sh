@@ -52,6 +52,18 @@ cat >"$REPO_A/.claude/guardrails.json" <<'JSON'
       "decision": "ask",
       "cmd_regex": "(^|\\s)(fly|flyctl)\\s+([^;|&]*\\s)?(deploy|secrets|ssh|postgres|pg|proxy)(\\s|$)",
       "reason": "Fly production command requires explicit user approval."
+    },
+    {
+      "id": "no-az-delete",
+      "decision": "deny",
+      "cmd_regex": "^az\\s+group\\s+delete\\b",
+      "reason": "Never delete Azure resource groups."
+    },
+    {
+      "id": "no-azure-staging-reset",
+      "decision": "deny",
+      "cmd_regex": "^(\\./)?scripts/azure-staging\\s+reset-demo\\b",
+      "reason": "Never reset the staging demo environment without approval."
     }
   ]
 }
@@ -264,6 +276,71 @@ check("deny += append var invalidation", "deny", mk('S=/tmp; S+=/sub; cd "$S" &&
 check("deny for-loop var invalidation", "deny", mk(f'S=/tmp; for S in /tmp "{repo_a}"; do cd "$S" && mix test; done', cwd=repo_b), INTERACTIVE_CLI)
 check("deny loop-body var reassignment invalidation", "deny", mk(f'S=/tmp; for i in 1 2; do cd "$S" && mix test; S="{repo_a}"; done', cwd=repo_b), INTERACTIVE_CLI)
 check("deny unquoted shell var containing whitespace", "deny", mk('S="/tmp/a /tmp/b"; cd $S && ls', cwd=repo_b), INTERACTIVE_CLI)
+
+# 3c. Round 1 review soundness & policy-matching regressions
+home_env = {**INTERACTIVE_CLI, "HOME": tmp_base}
+# A1: Tilde expansion in variable assignments (`;`, `&&`, `export`, `mise -C`, `env -C`, `bash -c`, quoted literal, `~user`)
+check("allow tilde assign ; cd into repo_b", "allow", mk('S=~/repo_b; cd "$S" && git status', cwd="/tmp"), home_env)
+check("allow tilde assign && cd into repo_b", "allow", mk('S=~/repo_b && cd "$S" && git status', cwd="/tmp"), home_env)
+check("allow export tilde assign into bash -c repo_b", "allow", mk('export S=~/repo_b; bash -c \'cd "$S" && git status\'', cwd="/tmp"), home_env)
+check("allow tilde assign with mise -C and env -C repo_b", "allow", mk('S=~/repo_b; env -C "$S" ls && mise -C "$S" exec -- echo ok', cwd="/tmp"), home_env)
+check("allow quoted tilde assign stays literal (not expanded to repo_a)", "allow", mk('S="~/repo_a"; cd "$S" && mix test', cwd=repo_b), home_env)
+check("allow single-quoted tilde assign stays literal", "allow", mk("S='~/repo_a'; cd \"$S\" && mix test", cwd=repo_b), home_env)
+check("deny tilde assign ; cd into repo_a ecto.drop", "deny", mk('S=~/repo_a; cd "$S" && mise exec -- mix ecto.drop', cwd=repo_b), home_env, "[no-ecto-drop]")
+check("deny tilde assign && cd into repo_a mix test", "deny", mk('S=~/repo_a && cd "$S" && mix test', cwd=repo_b), home_env, "[require-mise]")
+check("deny export tilde assign bash -c into repo_a", "deny", mk('export S=~/repo_a; bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env, "[require-mise]")
+check("deny prefix tilde assign bash -c into repo_a", "deny", mk('S=~/repo_a bash -c \'cd "$S" && mix test\'', cwd=repo_b), home_env, "[require-mise]")
+check("deny tilde assign mise -C into repo_a ecto.drop", "deny", mk('S=~/repo_a; mise -C "$S" exec -- mix ecto.drop', cwd=repo_b), home_env, "[no-ecto-drop]")
+check("deny tilde assign env -C into repo_a mix test", "deny", mk('S=~/repo_a; env -C "$S" mix test', cwd=repo_b), home_env, "[require-mise]")
+check("deny ~user tilde assign fails closed", "deny", mk('S=~nobody/repo_a; cd "$S" && ls', cwd=repo_b), home_env)
+check("deny prefix ~user tilde assign bash -c fails closed", "deny", mk('S=~nobody/repo_a bash -c \'cd "$S" && ls\'', cwd=repo_b), home_env)
+
+# A2: Case-pattern parser must not discard `S=$(pwd)` outside `case` (or inside a case arm body)
+check("deny S=/tmp; S=$(pwd) outside case invalidates S", "deny", mk('S=/tmp; S=$(pwd); cd "$S" && mix test', cwd=repo_a), INTERACTIVE_CLI)
+check("deny S=/tmp; S=$(pwd) inside case arm invalidates S", "deny", mk('case x in a) S=/tmp; S=$(pwd); cd "$S" && mix test;; esac', cwd=repo_a), INTERACTIVE_CLI)
+
+# A3: Conditional merging preserves every reachable short-circuit exit state across && and || chains
+check("deny intermediate && short-circuit var assignment", "deny", mk(f'S=/tmp; true && S="{repo_a}" && false && S=/tmp; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny intermediate && short-circuit cd into repo_a", "deny", mk(f"cd /tmp; true && cd {repo_a} && false && cd /tmp; mix test", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("deny intermediate || short-circuit var assignment", "deny", mk(f'S=/tmp; false || S="{repo_a}" || true || S=/tmp; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+
+# A4: Loops that mutate working directory run bounded fixed-point over entry cwd states
+check("deny loop 2nd iteration runs guarded command after body cd", "deny", mk(f"for i in 1 2; do mix test; cd {repo_a}; done", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("deny while loop 2nd iteration runs guarded command after body cd", "deny", mk(f"while test -f /tmp/x; do mix test; cd {repo_a}; done", cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("deny diverging relative cd inside loop fails closed", "deny", mk("for i in 1 2; do cd sub; done", cwd=repo_b), INTERACTIVE_CLI)
+check("allow convergent loop cd with harmless command", "allow", mk(f"for i in 1 2; do git status; cd {repo_a}; done", cwd=repo_b), INTERACTIVE_CLI)
+
+# A5: `read` option parsing (`-s`, `-rs`, `-k`, `-p`)
+check("deny zsh last-pipe read -s S invalidates var", "deny", mk(f'S=/tmp; echo "{repo_a}" | read -s S; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny zsh last-pipe read -rs S invalidates var", "deny", mk(f'S=/tmp; echo "{repo_a}" | read -rs S; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny zsh last-pipe read -k S invalidates var", "deny", mk(f'S=/tmp; echo "{repo_a}" | read -k S; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny zsh last-pipe read -p S invalidates var", "deny", mk(f'S=/tmp; echo "{repo_a}" | read -p S; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+
+# A6: Expanded `-`, `cd -- -`, positional `dirs` stack replacement, and `dirs -c`
+check("deny expanded X=-; cd $X with unknown OLDPWD", "deny", mk('X=-; cd "$X" && ls', cwd=repo_b), INTERACTIVE_CLI)
+check("deny expanded X=-; cd $X back into repo_a", "deny", mk('cd /tmp && X=- && cd "$X" && mix test', cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("deny cd -- - with unknown OLDPWD", "deny", mk("cd -- - && ls", cwd=repo_a), INTERACTIVE_CLI)
+check("deny cd -- - back into repo_a", "deny", mk("cd /tmp && cd -- - && mix test", cwd=repo_a), INTERACTIVE_CLI, "[require-mise]")
+check("deny positional dirs /guarded invalidates stack", "deny", mk(f"pushd /tmp && dirs {repo_a} && popd && mix test", cwd=repo_b), INTERACTIVE_CLI)
+check("deny dirs -c clears stack before popd", "deny", mk("pushd /tmp && dirs -c && popd && ls", cwd=repo_b), INTERACTIVE_CLI)
+check("allow read-only dirs -v preserves stack", "allow", mk(f"pushd {repo_a} && dirs -v && popd && mix test", cwd=repo_b), INTERACTIVE_CLI)
+
+# A7: Shell function calls & zsh `${NAME::=...}` / `${NAME:=...}`
+check("deny shell function f() mutating S invalidates S", "deny", mk(f'f() {{ S="{repo_a}"; }}; S=/tmp; f; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny shell function keyword mutating S invalidates S", "deny", mk(f'function f {{ S="{repo_a}"; }}; S=/tmp; f; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny shell function changing cwd into repo_a", "deny", mk(f'f() {{ cd "{repo_a}"; }}; f; mix test', cwd=repo_b), INTERACTIVE_CLI, "[require-mise]")
+check("deny zsh ${S::=...} parameter-expansion assignment invalidates S", "deny", mk(f'S=/tmp; : ${{S::="{repo_a}"}}; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+check("deny ${S:=...} parameter-expansion assignment invalidates S", "deny", mk(f'S=/tmp; : ${{S:="{repo_a}"}}; cd "$S" && mix test', cwd=repo_b), INTERACTIVE_CLI)
+
+# A8: Policy matching normalization (leading redirections, shell interpreter options, tracked executable vars)
+check("deny leading redirection before anchored az rule", "deny", mk("</dev/null az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("deny multiple leading redirections before anchored az rule", "deny", mk("2>/dev/null </dev/null az group delete -n rg"), INTERACTIVE_CLI, "[no-az-delete]")
+check("deny leading redirection before require-mise mix", "deny", mk("</dev/null mix test"), INTERACTIVE_CLI, "[require-mise]")
+check("deny sh -o errexit before anchored staging script rule", "deny", mk("sh -o errexit scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("deny bash -o pipefail before anchored staging script rule", "deny", mk("bash -o pipefail ./scripts/azure-staging reset-demo"), INTERACTIVE_CLI, "[no-azure-staging-reset]")
+check("deny tracked literal executable var before anchored az rule", "deny", mk('AZ_BIN=az; "$AZ_BIN" group delete -n rg'), INTERACTIVE_CLI, "[no-az-delete]")
+check("deny tracked literal executable var before require-mise mix", "deny", mk('MIX_BIN=mix; "$MIX_BIN" test'), INTERACTIVE_CLI, "[require-mise]")
+check("allow leading redirection before allowlisted docker compose pg_dump", "allow", mk("</dev/null docker compose exec -T db pg_dump -U postgres hourbun_dev > /tmp/x"), INTERACTIVE_CLI)
 
 # 4. Data commands, heredocs, comment stripping, allowlists
 check("allow rg mention", "allow", mk("rg 'mix ecto.drop' docs/"), INTERACTIVE_CLI)
