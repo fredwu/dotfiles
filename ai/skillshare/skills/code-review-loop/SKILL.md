@@ -54,7 +54,7 @@ When invoked by `execute-plan` or `ship-plan`, the calling workflow owns Git com
 
 In a **standalone** run with tracked repository changes, apply this default unless the user gives other Git directions:
 
-- Commit the task's tracked changes and repairs (excluding unrelated dirty or untracked work) on the default branch (`main` or `master`) once repairs and required checks pass (including after any post-cap or post-blocker direct repair and verification). Follow the repository's commit message conventions. Do not push, open a pull request, or deploy unless requested.
+- Commit the task's tracked changes and repairs (excluding unrelated dirty or untracked work) once repairs and required checks pass (including after any post-cap or post-blocker direct repair and verification), following `final-pass` (`Commit changes` and `Clean up`) for committing on the resolved integration target (or committing in an active task-owned integration worktree before integrating, revalidating if changed, and tearing down, while honoring any user-directed uncommitted disposition). Follow the repository's commit message conventions. Do not push, open a pull request, or deploy unless requested.
 - If the checkout starts on another branch and the user did not give Git directions, ask up front before starting whether to commit on that branch or leave changes uncommitted.
 
 ## Finish
@@ -63,4 +63,4 @@ The loop stage is `clean` when every requested reviewer is non-blocked, holds `b
 
 After the cap or a real blocker: inside `execute-plan` or `ship-plan`, hand residuals and missing coverage to `final-pass` for authorized direct repair and verification; standalone, complete authorized direct repairs and verification yourself (or run `final-pass`) before concluding. Preserve the loop's actual `capped` or `incomplete` status and identify repairs verified without fresh review. Never call direct inspection a clean review.
 
-During plan execution, follow `execute-plan` (`Completion and review checkpoints`). Report material findings, fixes, commits made (when standalone), rejected claims with reasons, rounds used, per-reviewer resolved model, coverage, terminal status, check-verified tail P3 tweaks, checks, and limits concisely. Remove only task-owned scratch and verify cleanup. Save reports or transcripts only on request.
+During plan execution, follow `execute-plan` (`Completion and review checkpoints`). Report material findings, fixes, commits made (when standalone), rejected claims with reasons, rounds used, per-reviewer resolved model, coverage, terminal status, check-verified tail P3 tweaks, checks, and limits concisely. Clean up all task-owned worktrees, temporary branches, scratch files, and unneeded unasked/verification processes or sessions created by the loop or its subagents under `final-pass` (`Clean up` and `Temporary files`) and verify cleanup. Save reports or transcripts only on request.

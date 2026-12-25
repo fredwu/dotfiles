@@ -12,7 +12,8 @@ Single canonical schema for session handoffs (`handoff`), stage transitions (`sh
 6. **`Verified checks`:** Each passing/failed/reused gate bound to its exact checked state: command, result, commit (`HEAD`), and **content identities** (such as file hashes or diff digests) for relevant dirty and untracked inputs under [Check evidence and reuse](../../final-pass/references/check-evidence.md).
 7. **`Review-stage & finding-ledger status`:** Rounds used, per-reviewer coverage/terminal status, and any open findings or objections (when applicable).
 8. **`Open blockers`:** Missing authority, external dependencies, or unresolved questions (`None` if clear).
-9. **`Next checkpoint`:** Immediate next action or resume entry point (and resume pointer `execute-plan/references/state-packet.md#resume-validation`).
+9. **`Pending task-owned resources`:** Any active task-owned worktrees (path, branch/`HEAD` SHA, and host workspace/task ID when host-managed), temporary branches (name and tip SHA), temporary files, unasked/verification background processes or servers (identity/command), verification browser tabs/Playwright sessions, or unasked device panels still pending integration or cleanup, with their cleanup owner (`None` if clear).
+10. **`Next checkpoint`:** Immediate next action or resume entry point (and resume pointer `execute-plan/references/state-packet.md#resume-validation`).
 
 ## Resume validation
 
@@ -22,3 +23,4 @@ When resuming work from a state packet or `.local/YYMMDD-handoff-*.md` file in a
 - **Reset thread-title sync on fresh threads:** Carry `T` and `P` from `Progress`, but when resuming in a new thread, discard any prior `lastSyncedP` and cached `<base title>` and re-bootstrap from the new thread's live title per the active host adapter in [Host runtime adapters](host-runtimes/index.md).
 - **Re-validate check evidence by content identity:** Compare each recorded check's `HEAD` and content identities (hashes or diff digests of relevant dirty/untracked inputs) against the current worktree under `check-evidence.md`. A matching `HEAD` and dirty path list alone does not prove unchanged content; rerun whenever content identity is missing, differs, or cannot be verified.
 - **Re-open active files directly:** Read listed `Active file paths` and the plan path rather than reconstructing details from memory.
+- **Adopt and re-verify pending task-owned resources:** Take cleanup ownership of any entries listed under `Pending task-owned resources` only after re-verifying that each still exists and matches its full recorded ownership identity (for worktrees: path plus branch/`HEAD` SHA and host workspace/task ID when applicable; for branches: name and tip SHA; for processes/sessions/tabs/panels: live handle/identity) before integrating or cleaning it up under `final-pass` (`Clean up` and `Temporary files`); if an entry's ownership or identity cannot be confirmed, leave it intact and report it instead.

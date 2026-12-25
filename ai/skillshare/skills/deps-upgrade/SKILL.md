@@ -35,7 +35,7 @@ Distinguish outdated-results exit codes from command failures. Track packages he
 
 Apply this default unless the user gives other Git directions:
 
-- Commit the upgrade changes (excluding unrelated dirty or untracked work) on the default branch (`main` or `master`) after `final-pass` and required checks pass (or as verified logical commits, with the final commit after `final-pass` settles). Do not push, open a pull request, or deploy unless requested.
+- Commit the upgrade changes (excluding unrelated dirty or untracked work) after `final-pass` and required checks pass (or as verified logical commits, with the final commit after `final-pass` settles), following `final-pass` (`Commit changes`, `Clean up`, and `Temporary files`) for committing on the resolved integration target (or committing in an active task-owned integration worktree before integrating, revalidating if changed, and cleaning up task-owned resources, while honoring any user-directed uncommitted disposition). Do not push, open a pull request, or deploy unless requested.
 - If the checkout starts on another branch and the user did not give Git directions, ask up front before edits begin whether to commit on that branch or leave changes uncommitted.
 - The main agent owns committing (delegated workers do not commit unless directed). Follow the repository's commit message conventions.
 

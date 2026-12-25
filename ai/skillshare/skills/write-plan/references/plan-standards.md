@@ -42,7 +42,7 @@ Include safe, evidenced cleanup in the directly affected scope. Do not invent fi
 
 In chat, link the plan or result and state briefly: material changes or corrections, verification limits, high-risk recommendations with reasons, mitigations, and residual risks, and any essential missing input or required authorization. Use plain language; omit praise, scorecards, process narration, and routine approval requests.
 
-Keep working state in context. Create no scratch files, reports, rankings, or ledgers; a saved plan, including one in `.local/`, is a durable deliverable. When a plan's execution steps need temporary files, give each one a concrete agent purpose, an owner, and removal after use, including after failure.
+Keep working state in context. Create no scratch files, reports, rankings, or ledgers; a saved plan, including one in `.local/`, is a durable deliverable. When a plan's execution steps need temporary files, worktrees, branches, or ephemeral processes, give each one a concrete agent purpose, an owner, and cleanup after use under `final-pass` (`Clean up` and `Temporary files`, including integrating task changes per the resolved Git disposition and cleaning up after failure).
 
 ## Plan file names
 

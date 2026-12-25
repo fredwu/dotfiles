@@ -22,7 +22,7 @@ Use this adapter when running inside T3 Code (verified per capability under [Hos
 ### Launch, isolation & idempotency
 
 1. Call `delegate_task` with the brief, `role: "review"` for reviews (or `role: "research"` for read-only investigations; `role` labels purpose and does not load a configured role), `interactionMode: "default"`, and normally `isolation: "shared"`.
-2. A worktree starts from the parent commit without uncommitted edits, so use `isolation: "worktree"` only when the target is fully committed.
+2. A worktree starts from the parent commit without uncommitted edits, so use `isolation: "worktree"` only when the target is fully committed and isolation is genuinely needed. T3 Code exposes no worktree-delete tool; treat every `isolation: "worktree"` delegate checkout and branch as task-owned and verify cleanup below.
 3. Use a fresh `delegate_task` for each reviewer in each round, with a distinct `clientRequestId` per reviewer launch that stays the same across retries of that launch. Keep each `taskId`. Do not use top-level thread tools, and do not send review prompts to a task's `childThreadId`.
 4. If a launch response is uncertain, retry with the same `clientRequestId` and inspect the task before assuming failure. A replacement for a confirmed failed or stopped task needs a fresh task and launch key in the same round under [Recover failed attempts](../../../code-review-loop/references/failure-recovery.md).
 
@@ -32,6 +32,7 @@ Use this adapter when running inside T3 Code (verified per capability under [Hos
 - **Shell & background command waits (distinct from delegates):** Delegate wait rules above do not replace command deadlines; follow `AGENTS.md`'s shell and background command timeout rules.
 - Answer child questions from existing authority and scope; do not add routine approval handoffs.
 - Read the completed `summary` of the original task, not progress output or another run. Verify the returned provider, model, and effort against the selection. T3 completion alone does not prove the target is clean. Read-only scope is an assignment, not a filesystem sandbox — apply the shared pre/post target fingerprint check in `external-runtime.md` and report independence and limits accurately.
+- **Worktree & branch cleanup:** For any `isolation: "worktree"` delegate (after reading its result, or after cancellation or failure), follow `final-pass` (`Clean up`) to integrate completed task changes into the resolved integration target, preserve any ignored deliverables, remove the delegate worktree with targeted `git worktree remove <path>` if still present (never `--force` on unintegrated content and never `git worktree prune`), delete its temporary branch, and verify via `git worktree list` and `git branch`. Do **not** apply automatic delegate teardown to `t3_worktree_handoff`: it moves the current thread itself into a new worktree/branch (typically user-requested)—never delete the worktree the active thread is bound to; if instructed to integrate it, integrate its changes and report the bound worktree/branch as a leftover unless the thread has moved elsewhere.
 
 ### Tool transport & bridge
 
