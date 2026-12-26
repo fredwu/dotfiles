@@ -23,6 +23,7 @@ Ask the user only when one of these conditions applies:
 
 - The context does not resolve the decision, and a wrong choice materially changes scope, acceptance, cost, risk, or authority.
 - The decision is very difficult or expensive to reverse, for example data loss, migrations, public interfaces, external commitments, or removal of behavior that people rely on. A clear recommendation does not remove the need to ask. Ask, and give the recommendation.
+- The intended task foreseeably requires unauthorized high-risk, costly, public, or hard-to-reverse execution actions under `AGENTS.md` (such as destructive or high-blast-radius production/DB changes, spending money, IAM/security/auth changes, external sends/public uploads, or unrequested push/deploy); batch these authorization questions once up front so execution does not stall mid-way.
 
 Do not ask about facts that you can find, routine implementation details, choices that the later work can make with better evidence, preferences with no material effect, or what the user already said.
 

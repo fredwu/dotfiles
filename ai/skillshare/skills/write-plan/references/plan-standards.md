@@ -34,7 +34,7 @@ For a phase with a new or significant UI/UX change, record the UX goals and cons
 
 ## Decisions and risk
 
-Resolve each decision with the best-supported recommendation, including high-risk, destructive, expensive, or hard-to-reverse choices. Risk alone is not a reason to defer to the user. Give mitigation, residual risk, and recovery steps where relevant. With incomplete evidence, state the assumptions, a conditional recommendation, and the decisive check or fallback, and continue. Keep open items only for essential unavailable input or required execution authorization, with a recommended path where possible. A recommendation never grants execution authority.
+Resolve each decision with the best-supported recommendation, including high-risk, destructive, expensive, or hard-to-reverse choices. Risk alone is not a reason to defer to the user. Give mitigation, residual risk, and recovery steps where relevant. With incomplete evidence, state the assumptions, a conditional recommendation, and the decisive check or fallback, and continue. Keep open items only for essential unavailable input or required execution authorization, with a recommended path where possible. Distinguish achievable agent-executable CLI, 1Password, local-deliverable, and host-browser steps (under `AGENTS.md`) from genuinely human-only steps or up-front-gated high-risk actions so plans do not preemptively classify browser or CLI workflows as manual user work. A recommendation never grants execution authority.
 
 Include safe, evidenced cleanup in the directly affected scope. Do not invent findings, cleanup, or scope.
 

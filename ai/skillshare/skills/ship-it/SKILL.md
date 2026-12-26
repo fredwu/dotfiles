@@ -7,13 +7,15 @@ metadata:
 
 # Ship It
 
-Commit any remaining task changes, push the branch, monitor CI until green (fixing failures at the root cause), and deploy. Explicit invocation authorizes these steps in order; never run this skill implicitly.
+Commit any remaining task changes, push the branch, monitor CI until green (fixing failures at the root cause), and deploy. Explicit invocation authorizes these steps in order; never run this skill implicitly. Proactively use repository env/config files (`.env`, `.envrc`), installed CLIs, 1Password (`op`), and the active host's built-in browser (per `AGENTS.md` and [Host runtime adapters](../execute-plan/references/host-runtimes/index.md)) to complete required deploy, post-deploy verification, and reversible non-production or explicitly targeted web-UI/local-deliverable steps rather than handing back avoidable manual checklists; before pushing, inspect documented CI workflows, automatic deployment triggers, and requested post-deploy steps and ask once up front (if not already authorized) before destructive or high-blast-radius production/DB changes, spending money, IAM/security/auth changes, or external communications/public uploads.
 
 ## 1. Commit (if needed)
 
 Inspect `git status`, `git diff`, and the current branch. If uncommitted changes belong to the current task, stage and commit them following the repository's commit conventions while leaving unrelated dirty or untracked work untouched. If all task changes are already committed, skip straight to push. Do not amend or rewrite already-pushed commits unless explicitly asked.
 
-## 2. Push
+## 2. Pre-flight & Push
+
+Before pushing, inspect the repository's documented CI workflows, deployment configuration, automatic push/CI deploy triggers, and any additional requested post-deploy steps: if pushing or deploying will foreseeably trigger unauthorized high-risk side effects under `AGENTS.md` (such as destructive migrations or production/DB changes, high-blast-radius live config changes beyond the requested deploy, billed API calls, IAM/security/auth changes, or external communications/public uploads), or if multiple deployment targets exist and the intended target is ambiguous, ask once up front in a single pre-flight batch before pushing.
 
 Push the current branch to its tracking remote (setting upstream if none is configured). Never force-push unless explicitly instructed; if the remote has diverged unexpectedly, stop and report instead of overwriting history.
 
@@ -41,6 +43,7 @@ Once CI passes (or is confirmed absent), find and run the project's documented d
 
 - If deployment triggers automatically from the push or green CI, monitor that deployment to completion instead of running a duplicate deploy.
 - Verify the deployment succeeds and passes any defined post-deploy health check.
+- Complete any remaining authorized reversible post-deploy configuration, web-UI steps, or local deliverables requested alongside shipping under `AGENTS.md` (checking env files, CLIs, 1Password, and the active host's built-in browser before treating any step as manual).
 - If no deployment target is configured, or multiple targets/environments exist and the intended target is ambiguous, ask the user before deploying rather than guessing.
 
 ## Report
