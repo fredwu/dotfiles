@@ -36,6 +36,8 @@
 ehthumbs.db
 Thumbs.db
 
+.local/
+
 .elixir_ls/
 
 /CLAUDE.local.md
